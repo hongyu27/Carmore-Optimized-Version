@@ -1,0 +1,9 @@
+# 本地构建/分析目录
+_build/
+_prev_session/
+_analysis/
+_tools/
+*.log
+*.tmp
+__pycache__/
+*.pyc

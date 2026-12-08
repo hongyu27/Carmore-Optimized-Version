@@ -1,25 +1,62 @@
-# CarMore Optimized Version
+﻿# CarMore 优化版 · v1.0（CarPlay 引擎替换为 DiPlay 0.2.22）
 
-CarMore 0.2.10 r14 面向老款安卓车机，支持安卓手机的 USB 与热点投屏，以及 iPhone 的有线与无线 CarPlay。最低系统版本为 Android 4.4（API 19）。
+CarMore（`com.unifiedconnect.app`）是运行在安卓车机上的"双入口投屏"应用：**苹果手机走 CarPlay，安卓手机走 CarLife**。
+原版的 CarPlay 是自研用户态网络栈实现（`liblwip_ncm_relay.so`），在部分车机上会出现"进入 CarPlay 画面后马上卡死、随后提示重连"。
 
-## R14 复现状态
+**本版把 CarPlay 实现替换为公开项目 [DiPlay 0.2.22](https://github.com/shihabal3amri/DiPlay) 的 CarPlay 引擎**（同一台车机真机实测正常），
+CarLife 与 CarMore 的首页界面保持不变，并把版本号改为 **v1.0**。
 
-已用 Apktool 3.0.3 重新组装 r14 的主 `classes.dex`，并确认它与 r14 安装包内的文件逐字节一致。APK 重建使用原版 CarMore 安装包作为基底，保留原有的第二个 DEX、资源和原生库。
+## 功能
 
-已在 Android 4.4.2（API 19）模拟器验证安装、CarPlay 入口、硬件图层渲染开关和图层重建后的 H.264 恢复出帧。AC8238 车机（1 GB 内存）上的长时间投屏、断线恢复与音频流畅度仍需真机验证。
+| 入口 | 行为 |
+|---|---|
+| 🍎 苹果手机 | 启动 DiPlay 0.2.22 引擎 → 有线 CarPlay（USB NCM，内置 MFi 身份） |
+| 🤖 安卓手机 | 启动 CarLife（Baidu 车机投屏），与 CarMore 原版一致 |
 
-## R15 有线 CarPlay 修复测试
+- **界面**：沿用 CarMore 原首页（两张卡片、中文、CarMore 配色与图标）
+- **单文件安装**：CarPlay 引擎已内置在 APK 的 `assets` 中，首次点击"苹果手机"自动释放并引导安装，用户只需安装一个 APK
+- **不互相抢 USB**：CarMore 旧的 CarPlay 组件在启动时自动禁用，插拔 USB 不会再拉起旧 CarPlay
+- 已实测：Xiaomi 25113PN0EC（Android 17 / API 37）+ iPhone 15 Pro（iOS 26.5.2）有线 CarPlay 显示与点击正常，CarLife 入口保留
 
-恢复了 NCM 原生库的发送回调，修复 USB 连线时 NCM/VPN 通道因缺少 `onTxFrame(byte[])` 而抛出 `NoSuchMethodError` 的问题。
+## 版本信息
 
-Android 4.4.2（API 19）模拟器已复现 R14 的原始错误。修复包通过覆盖安装、启动和两轮原生库初始化及关闭测试，lwIP 生成的 IPv6 回包均进入原有 NCM 发送队列。与 iPhone 的完整 USB 会话、拔线重连和长时间投屏仍待真机验证。
+| 项 | 值 |
+|---|---|
+| 应用包名 | `com.unifiedconnect.app` |
+| 版本名 / 版本号 | **v1.0 / 100** |
+| 签名 | `CN=CarMore R18`，证书 SHA-256 `f2a67a4e…a535` |
+| 基线 | CarMore 0.2.10 + DiPlay 0.2.22 CarPlay 引擎 |
+| 最低 Android | CarPlay：Android 7.0（API 24）；CarMore 外壳：API 19 |
+| 测试机型 | Xiaomi 25113PN0EC（Android 17） |
 
-## 待优化项目
+## 下载（本仓库 `apk/` 目录）
 
-1. **安卓断线与自动重连**。补充 USB、热点和投屏会话的阶段日志，排查间歇性断开、返回车机主菜单后断开，以及断线后手机仍显示已连接的问题。分别验证拔线重插、热点短时中断和主动退出。
-2. **CarPlay 音乐卡顿**。分别检查 USB 与 Wi-Fi 下的音频缓冲耗尽和播放头停滞，复测车机蓝牙同时开启时的自动暂停问题。
-3. **CarPlay 画面恢复**。测量从车机主界面切回 CarPlay 到首帧的时间，区分图层绑定、解码器恢复及关键帧等待，再决定优化位置。
+| 文件 | 说明 |
+|---|---|
+| `CarMore-v1.0-DiPlay-bundled.apk` | **推荐**：单文件版，引擎内置，装一个即可 |
+| `CarMore-v1.0-shell.apk` | 两文件版外壳（先装引擎再装它），便于单独替换引擎 |
+| `CarMore-CarPlayEngine-minimal.apk` | 配套 CarPlay 引擎（DiPlay 0.2.22，桌面无图标，与外壳同签名同包名） |
 
-## 发布安排
+校验值见 `apk/SHA256SUMS.txt`。
 
-待缺陷修复并完成验证后，将对应的 APK、可复现代码资料及构建说明一起发布。
+## 安装
+
+详见 [INSTALL.md](INSTALL.md)。
+
+## 实现与构建
+
+- 技术方案：[docs/技术方案.md](docs/技术方案.md)
+- 构建复现：[docs/构建复现.md](docs/构建复现.md)
+- 补丁与脚本：[src/](src/)
+
+## 许可与声明
+
+- 本仓库中的构建脚本与文档由本项目作者以 MIT 许可发布。
+- CarMore 原始应用及其中的 CarLife SDK 版权归各自权利人所有；本仓库仅分发在原始 APK 基础上修改的二进制，用于已获授权的设备与场景。
+- CarPlay 引擎来自 **DiPlay**（GPL-3.0）。本仓库随附上游源码归档（`third_party/DiPlay-0.2.22-source.zip`）及本次修改说明，以符合 GPL 要求；详见 [NOTICE.md](NOTICE.md)。
+- 本项目与 Apple、百度、比亚迪（BYD）、DiPlay 官方均无隶属关系；MFi 身份等材料的使用由使用者自行承担合规责任。
+
+## 项目历史
+
+- R14/R15 阶段的工作记录见 [docs/历史记录-R14-R15.md](docs/历史记录-R14-R15.md)。
+
