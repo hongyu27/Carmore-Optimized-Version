@@ -1,4 +1,4 @@
-﻿# CarMore 优化版 · v1.0（CarPlay 引擎替换为 DiPlay 0.2.22）
+# CarMore 优化版 · v1.0（CarPlay 引擎替换为 DiPlay 0.2.22）
 
 CarMore（`com.unifiedconnect.app`）是运行在安卓车机上的"双入口投屏"应用：**苹果手机走 CarPlay，安卓手机走 CarLife**。
 原版的 CarPlay 是自研用户态网络栈实现（`liblwip_ncm_relay.so`），在部分车机上会出现"进入 CarPlay 画面后马上卡死、随后提示重连"。
