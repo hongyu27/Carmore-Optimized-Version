@@ -29,7 +29,10 @@ CarLife 与 CarMore 的首页界面保持不变，并把版本号改为 **v1.0**
 | 最低 Android | CarPlay：Android 7.0（API 24）；CarMore 外壳：API 19 |
 | 测试机型 | Xiaomi 25113PN0EC（Android 17） |
 
-## 下载（本仓库 `apk/` 目录）
+## 下载
+
+- **GitHub Releases（推荐）**：https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.0
+- 或直接使用本仓库 `apk/` 目录下的文件：
 
 | 文件 | 说明 |
 |---|---|
