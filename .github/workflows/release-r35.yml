@@ -1,14 +1,13 @@
 name: Attach verified CarMore 106 downloads
 on:
-  push:
-    tags: ['v1.1-R35']
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
   upload:
-    if: github.repository == 'hongyu27/Carmore-Optimized-Version'
+    if: github.repository == 'hongyu27/Carmore-Optimized-Version' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -18,14 +17,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          tag=v1.1-R35
+          git init -q
+          git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag"
+          test "$(git rev-parse FETCH_HEAD)" = 5c3216b3f03888293b72b33267036a6692544d94
           apk=CarMore-v1.1-R35-Release.apk
           src=CarMore-engine-source-R35.zip
           for file in "$apk" "$src" SHA256SUMS.txt; do
-            gh api -H 'Accept: application/vnd.github.raw+json' \
-              "repos/$GITHUB_REPOSITORY/contents/delivery/R35/$file?ref=$GITHUB_SHA" > "$file"
+            git show "FETCH_HEAD:delivery/R35/$file" > "$file"
           done
           printf '%s  %s\n' \
             '2c6e71c55af231dcb072ded7233fa52186229d54ef171d668dc28189a72f800a' "$apk" \
             '76ba8181075b2ab84d03986088fe728debf9d8c385cf730787f774f9d1b5112c' "$src" | cmp - SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$apk" "$src" SHA256SUMS.txt
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "$apk" "$src" SHA256SUMS.txt
