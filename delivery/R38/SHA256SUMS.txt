@@ -1,0 +1,2 @@
+6c6abbfe91ff35a488ae1b8bcf2556d0fefe541acdfb4debe17e4a5a9f3db9fc  CarMore-v1.1-R38-Release.apk
+eab27340bf25adcb7c362a8b951431b0807fe2d942e694d830e9f0aacb85da91  CarMore-engine-source-R38.zip

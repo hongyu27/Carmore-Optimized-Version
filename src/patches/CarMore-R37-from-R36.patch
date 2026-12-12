@@ -1,0 +1,442 @@
+--- a/DiPlay-engine/enginehost/build.gradle.kts
++++ b/DiPlay-engine/enginehost/build.gradle.kts
+@@ -12,8 +12,8 @@
+         applicationId = "com.carmore.engine"
+         minSdk = 24
+         targetSdk = 28
+-        versionCode = 107
+-        versionName = "v1.1-R36"
++        versionCode = 108
++        versionName = "v1.1-R37"
+     }
+ 
+     buildTypes {
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/CarPlayHomeBluetooth.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/CarPlayHomeBluetooth.kt
+@@ -105,7 +105,7 @@
+         } catch (_: RuntimeException) {
+             return
+         }
+-        if (!allowed) return
++        if (!allowed || StartupRouter.blockAutomaticEntry(home)) return
+         val launched = runCatching { home.startActivity(Intent(home, EngineHostActivity::class.java)) }.isSuccess
+         if (launched) {
+             lastLaunch = now
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineHostActivity.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineHostActivity.kt
+@@ -181,6 +181,7 @@
+ 
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
++        StartupRouter.clearReturn(this)
+         CarPlayDiagnostics.event(this, "activity created")
+         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+ 
+@@ -311,7 +312,7 @@
+ 
+     override fun onNewIntent(intent: Intent) {
+         super.onNewIntent(intent)
+-        if (manualDisconnect || destroyRequested) return
++        if (manualDisconnect || backgroundHold || destroyRequested) return
+         applyWirelessSetting()
+         if (activeTransport == CarPlayTransport.WIRELESS && hasAppleUsbDevice()) {
+             onUsbAttached()
+@@ -331,6 +332,7 @@
+ 
+     override fun onResume() {
+         super.onResume()
++        if (manualDisconnect || backgroundHold || isFinishing) return
+         fullscreen.restore()
+         applyWirelessSetting()
+         if (hasAppleUsbDevice() && (activeTransport == CarPlayTransport.WIRELESS || usbWait != null))
+@@ -1035,7 +1037,7 @@
+         // activity must never touch a later connection that is using the same service.
+         if (wired) lastManualUsbClose = SystemClock.elapsedRealtime()
+         stopKeepAliveService()
+-        finish()
++        StartupRouter.returnHome(this, held = false)
+     }
+ 
+     private fun closeSessionOnly() {
+@@ -1395,7 +1397,7 @@
+         holdHandler.postDelayed(releaseHeldRunnable, HOLD_SESSION_MILLIS)
+         CarPlayDiagnostics.event(this, "hold started transport=$heldTransport")
+         appendLog("session held in background")
+-        finish()
++        StartupRouter.returnHome(this, held = true)
+     }
+ 
+     private fun statusText(status: CarPlayStatus): String = when (status) {
+@@ -1549,7 +1551,7 @@
+                 }
+             }
+         }
+-        private const val HOLD_SESSION_MILLIS = 10 * 60 * 1000L
++        private const val HOLD_SESSION_MILLIS = StartupRouter.HOLD_MS
+ 
+         internal fun heldAppleUsbAttached() {
+             val owner = heldController ?: return
+@@ -1588,6 +1590,7 @@
+             val closing = heldController
+             val media = heldSink
+             if (closing != null) appContextRef?.let {
++                StartupRouter.clearReturn(it)
+                 CarPlayDiagnostics.event(it, "hold released transport=$heldTransport")
+             }
+             heldController = null
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/SettingsActivity.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/SettingsActivity.kt
+@@ -64,7 +64,7 @@
+         content.addView(subtitle("CarMore 统一连接", theme))
+         content.addView(space(SETTINGS_BLOCK_GAP_DP))
+ 
+-        content.addView(card("启动时进入", startupLabel(), theme) { cycleStartupMode() })
++        content.addView(card("启动时进入", startupLabel(), theme) { chooseStartupMode() })
+         content.addView(card("无线 CarPlay", wirelessLabel(), theme) {
+             startActivity(Intent(this, WirelessSettingsActivity::class.java))
+         })
+@@ -148,9 +148,9 @@
+     }
+ 
+     private fun startupLabel(): String = when (prefs().getString(KEY_STARTUP, "home")) {
+-        "apple" -> "苹果手机连接页面（点击切换）"
+-        "android" -> "安卓手机连接页面（点击切换）"
+-        else -> "CarMore 首页（点击切换）"
++        "apple" -> "苹果手机连接页面（点击选择）"
++        "android" -> "安卓手机连接页面（点击选择）"
++        else -> "CarMore 首页（点击选择）"
+     }
+ 
+     override fun onResume() {
+@@ -160,14 +160,23 @@
+ 
+     private lateinit var lastWireless: WirelessCarPlaySettings
+ 
+-    private fun cycleStartupMode() {
+-        val next = when (prefs().getString(KEY_STARTUP, "home")) {
+-            "home" -> "apple"
+-            "apple" -> "android"
+-            else -> "home"
+-        }
+-        prefs().edit().putString(KEY_STARTUP, next).apply()
+-        recreate()
++    private fun chooseStartupMode() {
++        val modes = listOf("home", "apple", "android")
++        val current = modes.indexOf(prefs().getString(KEY_STARTUP, "home")).coerceAtLeast(0)
++        val apple = if (lastWireless.enabled) "苹果手机 · 插线优先，没插线用无线" else "苹果手机 · 等待 USB 连接"
++        val labels = arrayOf("CarMore 首页", apple, "安卓手机 · CarLife")
++        AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
++            .setTitle("启动时进入（下次启动生效）")
++            .setSingleChoiceItems(labels, current) { dialog, index ->
++                dialog.dismiss()
++                if (index != current) {
++                    prefs().edit().putString(KEY_STARTUP, modes[index]).apply()
++                    menuScroll = scroll.scrollY
++                    showMenu()
++                }
++            }
++            .setNegativeButton("取消", null)
++            .show()
+     }
+ 
+     private fun wirelessLabel(): String = when {
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/StartupRouter.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/StartupRouter.kt
+@@ -4,6 +4,8 @@
+ import android.app.AlertDialog
+ import android.content.Context
+ import android.content.Intent
++import android.os.SystemClock
++import java.io.File
+ 
+ /** Routes the app to the start page selected in Settings → 启动时进入. */
+ object StartupRouter {
+@@ -13,8 +15,46 @@
+     private const val APPLE_ACTIVITY = "com.carmore.app.EngineHostActivity"
+     private const val ANDROID_ACTIVITY = "com.baidu.carlifevehicle.CarlifeActivity"
+ 
++    internal const val RETURN_HOME = "com.unifiedconnect.RETURN_HOME"
++    private const val HOME = "com.unifiedconnect.app.UnifiedMainActivity"
++    private const val ROUTED = "com.carmore.app.startup_handled"
++    private const val SKIP_GUIDE = "com.carmore.app.skip_guide"
++    private const val EXIT_GRACE = 10_000L
++    internal const val HOLD_MS = 10 * 60_000L
++
++    // The shell and projection run in separate processes. SharedPreferences would cache stale values.
++    private fun marker(context: Context) = File(context.filesDir, "carplay-home-return")
++
++    internal fun blockAutomaticEntry(context: Context): Boolean = runCatching {
++        val file = marker(context)
++        if (!file.exists()) return false
++        val fields = file.readText().split(',')
++        val age = SystemClock.elapsedRealtime() - fields[0].toLong()
++        val limit = if (fields[1] == "hold") HOLD_MS else EXIT_GRACE
++        age in 0 until limit && kotlin.math.abs(System.currentTimeMillis() - fields[2].toLong()) < limit
++    }.getOrDefault(false)
++
++    internal fun clearReturn(context: Context) {
++        runCatching { marker(context).delete() }
++    }
++
++    internal fun returnHome(activity: Activity, held: Boolean) {
++        val reason = if (held) "hold" else "disconnect"
++        val saved = runCatching {
++            writePrivateSnapshot(marker(activity), "${SystemClock.elapsedRealtime()},$reason,${System.currentTimeMillis()}")
++        }.isSuccess
++        val opened = runCatching {
++            activity.startActivity(Intent(RETURN_HOME).setClassName(activity, HOME)
++                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP or
++                    Intent.FLAG_ACTIVITY_NO_ANIMATION))
++        }.isSuccess
++        CarPlayDiagnostics.event(activity, "home return reason=$reason opened=$opened saved=$saved")
++        activity.finish()
++    }
++
+     @JvmStatic
+     fun applyFirstRunGuide(activity: Activity) {
++        if (activity.intent?.getBooleanExtra(SKIP_GUIDE, false) == true) return
+         val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+         if (prefs.getBoolean("first_run_done", false)) return
+         val mode = prefs.getString(KEY_STARTUP_MODE, "home") ?: "home"
+@@ -35,6 +75,23 @@
+ 
+     @JvmStatic
+     fun applyIfNeeded(activity: Activity) {
++        val entry = activity.intent ?: return
++        val action = entry.action
++        if (action != Intent.ACTION_MAIN && action != RETURN_HOME && action != null) {
++            entry.putExtra(SKIP_GUIDE, true)
++            return // In particular, leave the shell's explicit RESTART_MODE intact.
++        }
++        // The shell checks this action *after* this hook. Suppress its second,
++        // independent last_mode launch, even when the requested startup page is home.
++        entry.action = RETURN_HOME
++        val returning = action == RETURN_HOME || entry.getBooleanExtra(ROUTED, false) ||
++            entry.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0 || blockAutomaticEntry(activity)
++        entry.putExtra(ROUTED, true)
++        if (returning) {
++            entry.putExtra(SKIP_GUIDE, true)
++            CarPlayDiagnostics.event(activity, "startup stay_home")
++            return
++        }
+         val mode = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+             .getString(KEY_STARTUP_MODE, "home") ?: "home"
+         val target = when (mode) {
+@@ -44,12 +101,13 @@
+         }
+         val intent = Intent().apply {
+             setClassName(activity, target)
+-            action = Intent.ACTION_MAIN
++            this.action = Intent.ACTION_MAIN
+             addCategory(Intent.CATEGORY_LAUNCHER)
+             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                 Intent.FLAG_ACTIVITY_NO_ANIMATION)
+         }
+-        activity.startActivity(intent)
+-        activity.overridePendingTransition(0, 0)
++        val opened = runCatching { activity.startActivity(intent) }.isSuccess
++        if (opened) activity.overridePendingTransition(0, 0)
++        CarPlayDiagnostics.event(activity, "startup target=$mode opened=$opened")
+     }
+ }
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R33BluetoothTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R33BluetoothTest.kt
+@@ -107,3 +107,78 @@
+         assertEquals(EngineHostActivity::class.java.name, launches.nextStartedActivity?.component?.className)
+     }
+ }
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [27, 29], manifest = Config.NONE)
++class R37HomeTest {
++    private fun home(action: String = Intent.ACTION_MAIN): Activity =
++        Robolectric.buildActivity(Activity::class.java, Intent(action)).setup().windowFocusChanged(true).get()
++    private fun choose(activity: Activity, value: String) {
++        activity.getSharedPreferences("carmore_settings", 0).edit().putString("startup_mode", value).apply()
++    }
++
++    @Test fun startupHasOneOwnerAndNeverOverridesExplicitShellNavigation() {
++        for ((mode, target) in listOf("home" to null, "apple" to EngineHostActivity::class.java.name,
++            "android" to "com.baidu.carlifevehicle.CarlifeActivity", "unknown" to null)) {
++            val a = home()
++            choose(a, mode)
++            StartupRouter.applyIfNeeded(a)
++            assertEquals(target, shadowOf(a).nextStartedActivity?.component?.className)
++            assertEquals(StartupRouter.RETURN_HOME, a.intent.action)
++            // The shell restores MAIN after handling the initial intent.
++            a.intent.action = Intent.ACTION_MAIN
++            StartupRouter.applyIfNeeded(a)
++            assertNull(shadowOf(a).nextStartedActivity)
++            val back = home(StartupRouter.RETURN_HOME)
++            StartupRouter.applyIfNeeded(back)
++            assertNull(shadowOf(back).nextStartedActivity)
++        }
++        val restart = home("com.unifiedconnect.RESTART_MODE")
++        choose(restart, "apple")
++        StartupRouter.applyIfNeeded(restart)
++        assertEquals("com.unifiedconnect.RESTART_MODE", restart.intent.action)
++        assertNull(shadowOf(restart).nextStartedActivity)
++        val history = home()
++        history.intent.addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
++        StartupRouter.applyIfNeeded(history)
++        assertNull(shadowOf(history).nextStartedActivity)
++    }
++
++    @Test fun backgroundReturnsToHomeAndSuppressesStartupAndBluetoothUntilResume() {
++        val engine = home()
++        choose(engine, "apple")
++        StartupRouter.returnHome(engine, true)
++        val exit = shadowOf(engine).nextStartedActivity
++        assertEquals(StartupRouter.RETURN_HOME, exit.action)
++        assertEquals("com.unifiedconnect.app.UnifiedMainActivity", exit.component?.className)
++        org.junit.Assert.assertTrue(engine.isFinishing)
++        val a = home()
++        StartupRouter.applyIfNeeded(a)
++        assertNull(shadowOf(a).nextStartedActivity)
++        val phone = BluetoothAdapter.getDefaultAdapter().getRemoteDevice("00:11:22:33:44:55")
++        shadowOf(phone).setBondState(BluetoothDevice.BOND_BONDED)
++        WirelessCarPlaySettings(enabled = true, preferredPhone = phone.address, launchOnBluetooth = true).save(a)
++        val receiver = CarPlayHomeBluetooth(a)
++        val event = Intent(BluetoothDevice.ACTION_ACL_CONNECTED).putExtra(BluetoothDevice.EXTRA_DEVICE, phone)
++        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(40))
++        receiver.onReceive(a, event)
++        assertNull(shadowOf(a).nextStartedActivity)
++        StartupRouter.clearReturn(a)
++        receiver.onReceive(a, event)
++        assertEquals(EngineHostActivity::class.java.name, shadowOf(a).nextStartedActivity?.component?.className)
++    }
++
++    @Test fun disconnectBlocksImmediateReopenButDoesNotChangeStartupPreference() {
++        val engine = home()
++        choose(engine, "apple")
++        StartupRouter.returnHome(engine, false)
++        shadowOf(engine).nextStartedActivity
++        val back = home()
++        StartupRouter.applyIfNeeded(back)
++        assertNull(shadowOf(back).nextStartedActivity)
++        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(11))
++        val fresh = home()
++        StartupRouter.applyIfNeeded(fresh)
++        assertEquals(EngineHostActivity::class.java.name, shadowOf(fresh).nextStartedActivity?.component?.className)
++    }
++}
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R34MenuTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R34MenuTest.kt
+@@ -47,6 +47,21 @@
+             val menu = listOf("启动时进入", "无线 CarPlay", "显示比例", "画质调节", "连接教程", "诊断与日志", "许可与致谢")
+             assertEquals(menu, names())
+             capture(body, width, "settings-$widthDp")
++            cards()[0].performClick()
++            val startup = ShadowAlertDialog.getLatestAlertDialog()
++            assertEquals(3, startup.listView.count)
++            assertEquals(0, startup.listView.checkedItemPosition)
++            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
++            startup.listView.scrollIndicators = 0
++            capture(startup.listView, width - 64 * density, "startup-$widthDp")
++            startup.listView.performItemClick(null, 1, 1L)
++            assertEquals("apple", activity.getSharedPreferences("carmore_settings", 0).getString("startup_mode", null))
++            assertNull(org.robolectric.Shadows.shadowOf(activity).nextStartedActivity)
++            cards()[0].performClick()
++            val second = ShadowAlertDialog.getLatestAlertDialog()
++            assertEquals(1, second.listView.checkedItemPosition)
++            second.cancel()
++            assertEquals(menu, names())
+             cards()[3].performClick()
+             assertEquals(5, cards().size)
+             assertTrue(names().first().contains("已选"))
+@@ -73,8 +88,10 @@
+ 
+     private fun capture(view: View, width: Int, name: String) {
+         view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+-            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
++            if (view is android.widget.ListView) View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.AT_MOST)
++            else View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+         view.layout(0, 0, width, view.measuredHeight)
++        if (view is android.widget.ListView) assertEquals(view.count, view.childCount)
+         for (label in children(view).filterIsInstance<TextView>()) {
+             assertTrue(label.width > 0 && label.height > 0)
+             assertTrue(label.layout.getEllipsisCount(label.lineCount - 1) == 0)
+--- a/src/scripts/SignCarMore.java
++++ b/src/scripts/SignCarMore.java
+@@ -10,8 +10,8 @@
+     private static final String R18 = "f2a67a4ef1298302c6a080773b66739b10291be2d949b7698c987af0a5f1a535";
+     private static final String TOOL_HASH = "3716d9311e55d2b0918a2fd9d54ba9e406c5f6abeea700b287f11259bc163dec";
+     private static final Path TOOL = Paths.get("tools", "apksigner.jar");
+-    private static final Path INPUT = Paths.get("tools", "CarMore-107.unsigned");
+-    private static final Path OUTPUT = Paths.get("CarMore-v1.1-R36-Release.apk");
++    private static final Path INPUT = Paths.get("tools", "CarMore-108.unsigned");
++    private static final Path OUTPUT = Paths.get("CarMore-v1.1-R37-Release.apk");
+ 
+     private static void check(Path path, String expected) throws Exception {
+         byte[] digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path));
+--- a/src/scripts/patch_p57rc.py
++++ b/src/scripts/patch_p57rc.py
+@@ -73,10 +73,10 @@
+         '    <usb-device vendor-id="1452" />\n</resources>\n', encoding="utf-8",
+     )
+     config = resources / "apktool.yml"
+-    edit(config, lambda text: replace(text, "versionCode: 101", "versionCode: 107"))
+-    edit(config, lambda text: replace(text, "versionName: v1.1", "versionName: v1.1-R36"))
+-    root.set(ANDROID + "versionCode", "107")
+-    root.set(ANDROID + "versionName", "v1.1-R36")
++    edit(config, lambda text: replace(text, "versionCode: 101", "versionCode: 108"))
++    edit(config, lambda text: replace(text, "versionName: v1.1", "versionName: v1.1-R37"))
++    root.set(ANDROID + "versionCode", "108")
++    root.set(ANDROID + "versionName", "v1.1-R37")
+     tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+ 
+ 
+@@ -169,7 +169,7 @@
+         usb_filter, _ = parse_axml(archive.read(USB_RESOURCE))
+     manifest_attrs = attrs(manifest)
+     if (manifest_attrs["package"], manifest_attrs["versionCode"], manifest_attrs["versionName"]) != (
+-        "com.unifiedconnect.app", "107", "v1.1-R36",
++        "com.unifiedconnect.app", "108", "v1.1-R37",
+     ):
+         raise ValueError("patched APK has unexpected package or version fields")
+     permission = manifest_attrs["package"] + ".USB_PERMISSION_RESULT"
+--- a/src/scripts/update_r32_engine.py
++++ b/src/scripts/update_r32_engine.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Prepare an unsigned 107 test build only from the pinned signed 103 and matching engines."""
++"""Prepare an unsigned 108 test build only from the pinned signed 103 and matching engines."""
+ import argparse
+ import hashlib
+ import struct
+@@ -39,13 +39,13 @@
+                 field = pos + header + start + i * stride
+                 _, name, raw, _, _, dtype, value = struct.unpack_from("<IIIHBBI", data, field)
+                 if names[name] == "versionCode" and dtype == 16 and value == 103:
+-                    struct.pack_into("<I", result, field + 16, 107)
++                    struct.pack_into("<I", result, field + 16, 108)
+                     updated.add("code")
+                 if names[name] == "versionName" and dtype == 3 and raw == value and names[value] == "v1.1-R32":
+                     offset = string_base + struct.unpack_from("<I", data, offset_base + value * 4)[0] + 2
+                     if data[offset:offset+16] != "v1.1-R32".encode("utf-16-le"):
+                         raise ValueError("unexpected encoding")
+-                    result[offset:offset+16] = "v1.1-R36".encode("utf-16-le")
++                    result[offset:offset+16] = "v1.1-R37".encode("utf-16-le")
+                     updated.add("name")
+             break
+         pos += length
+@@ -73,8 +73,8 @@
+     with ZipFile(new_engine) as engine:
+         root, _ = parse_axml(engine.read(MANIFEST))
+         attrs = {k: v for _, k, v, _ in root["attrs"]}
+-        if (attrs["versionName"], attrs["versionCode"]) != ("v1.1-R36", "107"):
+-            raise ValueError("expected R36 release engine")
++        if (attrs["versionName"], attrs["versionCode"]) != ("v1.1-R37", "108"):
++            raise ValueError("expected R37 release engine")
+     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+         raw, aligned = Path(temp) / "raw.apk", Path(temp) / "aligned.apk"
+         with ZipFile(base) as original, ZipFile(raw, "w") as target:
+@@ -97,7 +97,7 @@
+                 if result.read(name) != (replace[name] if name in replace else original.read(name)):
+                     raise ValueError("mismatch: " + name)
+         aligned.rename(output)
+-        print("Verified", len(names) - 2, "unchanged entries. Unsigned R36 requires local R18 signing.")
++        print("Verified", len(names) - 2, "unchanged entries. Unsigned R37 requires local R18 signing.")
+ 
+ 
+ if __name__ == "__main__":

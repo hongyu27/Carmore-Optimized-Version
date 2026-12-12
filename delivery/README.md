@@ -1,16 +1,18 @@
-# 106 交付文件
+# 下载 CarMore 109
 
-[发布说明](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R35) · [使用教程](../INSTALL.md) · [开发交接](../项目交接单.md)
+[109 发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R38) · [图文教程](../INSTALL.md) · [已知问题](../KNOWN_ISSUES.md) · [开发交接](../项目交接单.md)
 
 | 文件 | 用途 |
 | --- | --- |
-| [CarMore-v1.1-R35-Release.apk](R35/CarMore-v1.1-R35-Release.apk) | 车主下载这一项即可。已用原证书签名。 |
-| [CarMore-engine-source-R35.zip](R35/CarMore-engine-source-R35.zip) | Android 引擎工程、合包脚本、测试和改动记录。已经包含 104–106 的修改。 |
-| [SHA256SUMS.txt](R35/SHA256SUMS.txt) | 核对上述两份文件。进入 R35 目录运行 `sha256sum -c SHA256SUMS.txt`，或在 Windows 用 `Get-FileHash` 对比。 |
+| [CarMore-v1.1-R38-Release.apk](R38/CarMore-v1.1-R38-Release.apk) | 车主只需下载这一项。请在停车时安装和测试。 |
+| [CarMore-engine-source-R38.zip](R38/CarMore-engine-source-R38.zip) | 完整的 109 引擎工程、合包脚本及测试，不含原车机外壳与 CarLife 的完整源码。 |
+| [SHA256SUMS.txt](R38/SHA256SUMS.txt) | 进入 R38 目录运行 `sha256sum -c SHA256SUMS.txt`，或在 Windows 用 `Get-FileHash` 比对对应文件。 |
 
-GitHub 自动生成的 Source code 压缩包是整个仓库的快照。要编译引擎，优先取单独的 engine-source 文件。源码包内的交接文字是打包时的记录，后续开发从仓库根目录的交接单开始。
+GitHub 自动生成的 Source code 附件是仓库快照。只取引擎时选上面的 engine-source 包，需要合包时保留 103 的安装包和参考源码。查看每一版的改动可直接读[代码补丁](../src/README.md)。
 
----
+## 106 历史版本
+
+[发布说明](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R35) · [安装包](R35/CarMore-v1.1-R35-Release.apk) · [源码](R35/CarMore-engine-source-R35.zip) · [校验表](R35/SHA256SUMS.txt)
 
 ## R32 原始基线与历史文件
 
@@ -24,4 +26,4 @@ GitHub 自动生成的 Source code 压缩包是整个仓库的快照。要编译
 | [SHA256SUMS.txt](SHA256SUMS.txt) | 需要确认下载完整的人 | Windows 在下载目录打开 PowerShell，运行 `Get-FileHash .\CarMore-v1.1-R32-Release.apk`，对比对应行，大小写无关。 |
 | Source code (zip / tar.gz) | 需要整个仓库快照的人 | GitHub 自动生成。单独获取引擎工程请选上面的 engine-source 文件。 |
 
-整套压缩包内的「已签名交付包」还含引擎源码、构建说明、交接单和校验文件。压缩包保留打包时的文档，新的云窗口请优先看[主分支交接单](../项目交接单.md)。重新合包还需另备 101 底包，签名密钥和口令不随包提供。
+整套压缩包内的「已签名交付包」还含引擎源码、构建说明、交接单和校验文件。压缩包保留打包时的文档，新的云窗口请优先看[主分支交接单](../项目交接单.md)。仅复现历史 103 整包时需另备 101 底包，签名密钥和口令不随包提供。

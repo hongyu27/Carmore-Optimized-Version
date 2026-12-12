@@ -1,0 +1,268 @@
+--- a/DiPlay-engine/enginehost/build.gradle.kts
++++ b/DiPlay-engine/enginehost/build.gradle.kts
+@@ -12,8 +12,8 @@
+         applicationId = "com.carmore.engine"
+         minSdk = 24
+         targetSdk = 28
+-        versionCode = 106
+-        versionName = "v1.1-R35"
++        versionCode = 107
++        versionName = "v1.1-R36"
+     }
+ 
+     buildTypes {
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineHostActivity.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineHostActivity.kt
+@@ -650,7 +650,7 @@
+                 CarPlayDiagnostics.event(this, "display pixels=${display.widthPixels}x${display.heightPixels} scale=$scale " +
+                     "physical_mm=${display.widthPhysicalMm}x${display.heightPhysicalMm} quality=$quality " +
+                     "panel=${width}x$height low_ram=$lowRam fps=${display.fps}")
+-                createController(id, transport, settings, setup.credentials, identity, pairings, display)
++                createController(id, transport, settings, setup.credentials, identity, pairings, display, refresh)
+             }
+         }
+     }
+@@ -665,6 +665,7 @@
+         identity: AirPlayIdentity,
+         pairings: PairingStore,
+         mainDisplay: AirPlayDisplayConfig,
++        previousPhone: UsbNode?,
+     ) {
+         startKeepAliveService()
+         appendLog("startSession transport=$transport attempts=$retryAttempts")
+@@ -752,6 +753,14 @@
+             CarPlayController(
+                 context = this,
+                 config = runtimeConfig,
++                retryUnansweredUsb = { device ->
++                    val manager = app.getSystemService(UsbManager::class.java)
++                    val retry = previousPhone != null && manager != null &&
++                        previousPhone.name == device.deviceName &&
++                        previousPhone.matches(manager.currentAppleNode(), manager.hasPermission(device))
++                    CarPlayDiagnostics.event(app, "usb transition unanswered retry=$retry")
++                    retry
++                },
+                 airPlayConfig = airPlayConfig,
+                 identity = identity,
+                 pairings = pairings,
+@@ -1082,6 +1091,8 @@
+         }.also { mainHandler.postDelayed(it, 1_000) }
+     }
+ 
++    private var usbScanGeneration = 0
++
+     private fun onUsbAttached() {
+         if (manualDisconnect || destroyRequested) return
+         CarPlayDiagnostics.event(this, "usb attached")
+@@ -1192,10 +1203,11 @@
+                                 ConnectionStep.USB_GRANTED -> setStatus("USB 已授权，正在连接 iPhone…")
+                                 ConnectionStep.USB_REENUMERATING -> {
+                                     reenumerating = true
++                                    val scan = ++usbScanGeneration
+                                     // Some Android 8 head units replace the device node without
+                                     // forwarding ATTACHED. Rescan after the engine's same-node check.
+                                     mainHandler.postDelayed({
+-                                        if (isCurrent(id) && state == State.STARTING && reenumerating &&
++                                        if (scan == usbScanGeneration && isCurrent(id) && state == State.STARTING && reenumerating &&
+                                             usbStep == ConnectionStep.USB_REENUMERATING &&
+                                             controller?.isUsbTransitionPending() == true) {
+                                             val present = hasAppleUsbDevice()
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/UsbReopen.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/UsbReopen.kt
+@@ -57,12 +57,14 @@
+             "unavailable"
+         }
+         log("usb refresh result=$result")
+-        if (result == "reset" || result == "profile" || result == "profile_reset") {
++        if (result == "reset" || result == "profile" || result == "profile_reset" || result == "profile_confirmed") {
+             val state = awaitReturn({ manager.currentAppleNode() }, Thread::sleep)
+             log("usb refresh enumeration=$state")
+         }
+     }
+ 
++    // Leave the network profile long enough for iOS to observe the end of the old link.
++    // An immediate reset can undo the profile change. Fall back to reset on refusal only.
+     private fun refreshPort(manager: UsbManager): String {
+         val phone = manager.onlyApple() ?: return "no_single_phone"
+         if (!matches(phone.node(), manager.hasPermission(phone))) return "changed_or_ungranted"
+@@ -79,6 +81,17 @@
+             val ordinary = (0 until phone.configurationCount).map(phone::getConfiguration)
+                 .firstOrNull(::isOrdinaryProfile)
+             val switched = ordinary != null && runCatching { connection.setConfiguration(ordinary) }.getOrDefault(false)
++            if (switched) {
++                Thread.sleep(1_500)
++                if (!current()) return "profile"
++                val value = ByteArray(1)
++                // USB standard GET_CONFIGURATION. Some head units cannot read it back.
++                val read = runCatching {
++                    connection.controlTransfer(0x80, 8, 0, 0, value, 1, 500)
++                }.getOrNull()
++                if (read != 1) return "profile"
++                if ((value[0].toInt() and 0xff) == ordinary!!.id) return "profile_confirmed"
++            }
+             // On Android 8.1 this per-device operation is available on some head units.
+             // Other versions can deny it. Never force access, reset the bus or re-request consent.
+             val reset = current() && runCatching {
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R35UsbPortTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R35UsbPortTest.kt
+@@ -26,6 +26,12 @@
+         @Implementation fun setConfiguration(config: UsbConfiguration): Boolean {
+             actions.add("select ${config.id}")
+             return supported
++        }
++        @Implementation fun controlTransfer(type: Int, request: Int, value: Int, index: Int,
++            data: ByteArray, length: Int, timeout: Int): Int {
++            actions.add("read $type $request")
++            data[0] = 9
++            return 1
+         }
+         @Implementation fun resetDevice(): Boolean {
+             actions.add("reset")
+@@ -79,8 +85,8 @@
+             supported = allowed
+             val events = mutableListOf<String>()
+             node.refresh(usb, events::add)
+-            assertEquals(listOf("open", "select 9", "reset", "close"), actions)
+-            assertTrue(events.first().endsWith(if (allowed) "profile_reset" else "unsupported"))
++            assertEquals(listOf("open", "select 9", if (allowed) "read 128 8" else "reset", "close"), actions)
++            assertTrue(events.first().endsWith(if (allowed) "profile_confirmed" else "unsupported"))
+             assertTrue(events.none { "/dev/" in it })
+         }
+     }
+--- a/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayController.kt
++++ b/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayController.kt
+@@ -197,6 +197,7 @@
+     private val clearPairRecord: () -> Unit = {},
+     private val locationProvider: Iap2LocationProvider? = null,
+     private val vehicleStatusProvider: com.shilapi.xcertplay.transport.VehicleStatusProvider? = null,
++    private val retryUnansweredUsb: (UsbDevice) -> Boolean = { false },
+ ) : Closeable {
+     init {
+         require(!config.locationReportingEnabled || locationProvider != null) {
+@@ -2306,6 +2307,14 @@
+             connectionDiagnostic(
+                 "USB transition unanswered after ${REENUMERATION_WAIT_MILLIS}ms count=$attempt; checking the iPhone again",
+             )
++            // Only the manual, same-phone return can opt in. A real attach cancels
++            // this timer via availabilityPollGeneration. Never retry a rejected request.
++            if (WiredConfigurationAction.retryUnanswered(attempt, MAXIMUM_REENUMERATION_ATTEMPTS,
++                    WiredSessionMemory.startedOn(listed.deviceName)) &&
++                runCatching { retryUnansweredUsb(listed) }.getOrDefault(false)) {
++                beginReenumeration(listed, fallbackAfterRejection = true)
++                return@postDelayed
++            }
+             requestIphonePermission(listed)
+         }, REENUMERATION_WAIT_MILLIS)
+     }
+--- a/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/orchestration/WiredConfigurationAction.kt
++++ b/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/orchestration/WiredConfigurationAction.kt
+@@ -17,6 +17,9 @@
+     ;
+ 
+     companion object {
++        fun retryUnanswered(attempt: Int, limit: Int, sessionAlreadyStarted: Boolean) =
++            sessionAlreadyStarted && attempt == 1 && attempt < limit
++
+         /**
+          * [found] is a configuration with USBMUX and NCM, and [carPlayMode] says that it also has
+          * Apple Ethernet. A rejected request falls back to [found] (see [fallbackAfterRejection]).
+--- a/DiPlay-engine/shared/src/test/java/com/shilapi/xcertplay/orchestration/WiredConfigurationActionTest.kt
++++ b/DiPlay-engine/shared/src/test/java/com/shilapi/xcertplay/orchestration/WiredConfigurationActionTest.kt
+@@ -6,6 +6,13 @@
+ import org.junit.Test
+ 
+ class WiredConfigurationActionTest {
++    @Test fun onlyOneExtraRequestOnAnUnansweredReturn() {
++        assertTrue(WiredConfigurationAction.retryUnanswered(1, 2, true))
++        assertFalse(WiredConfigurationAction.retryUnanswered(1, 2, false))
++        assertFalse(WiredConfigurationAction.retryUnanswered(2, 2, true))
++        assertFalse(WiredConfigurationAction.retryUnanswered(1, 1, true))
++    }
++
+     private fun choose(found: Boolean, carPlayMode: Boolean, tried: Int) =
+         WiredConfigurationAction.choose(found, carPlayMode, tried, maximumTransitions = 2)
+ 
+--- a/src/scripts/SignCarMore.java
++++ b/src/scripts/SignCarMore.java
+@@ -10,8 +10,8 @@
+     private static final String R18 = "f2a67a4ef1298302c6a080773b66739b10291be2d949b7698c987af0a5f1a535";
+     private static final String TOOL_HASH = "3716d9311e55d2b0918a2fd9d54ba9e406c5f6abeea700b287f11259bc163dec";
+     private static final Path TOOL = Paths.get("tools", "apksigner.jar");
+-    private static final Path INPUT = Paths.get("tools", "CarMore-106.unsigned");
+-    private static final Path OUTPUT = Paths.get("CarMore-v1.1-R35-Release.apk");
++    private static final Path INPUT = Paths.get("tools", "CarMore-107.unsigned");
++    private static final Path OUTPUT = Paths.get("CarMore-v1.1-R36-Release.apk");
+ 
+     private static void check(Path path, String expected) throws Exception {
+         byte[] digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path));
+--- a/src/scripts/patch_p57rc.py
++++ b/src/scripts/patch_p57rc.py
+@@ -73,10 +73,10 @@
+         '    <usb-device vendor-id="1452" />\n</resources>\n', encoding="utf-8",
+     )
+     config = resources / "apktool.yml"
+-    edit(config, lambda text: replace(text, "versionCode: 101", "versionCode: 106"))
+-    edit(config, lambda text: replace(text, "versionName: v1.1", "versionName: v1.1-R35"))
+-    root.set(ANDROID + "versionCode", "106")
+-    root.set(ANDROID + "versionName", "v1.1-R35")
++    edit(config, lambda text: replace(text, "versionCode: 101", "versionCode: 107"))
++    edit(config, lambda text: replace(text, "versionName: v1.1", "versionName: v1.1-R36"))
++    root.set(ANDROID + "versionCode", "107")
++    root.set(ANDROID + "versionName", "v1.1-R36")
+     tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+ 
+ 
+@@ -169,7 +169,7 @@
+         usb_filter, _ = parse_axml(archive.read(USB_RESOURCE))
+     manifest_attrs = attrs(manifest)
+     if (manifest_attrs["package"], manifest_attrs["versionCode"], manifest_attrs["versionName"]) != (
+-        "com.unifiedconnect.app", "106", "v1.1-R35",
++        "com.unifiedconnect.app", "107", "v1.1-R36",
+     ):
+         raise ValueError("patched APK has unexpected package or version fields")
+     permission = manifest_attrs["package"] + ".USB_PERMISSION_RESULT"
+--- a/src/scripts/update_r32_engine.py
++++ b/src/scripts/update_r32_engine.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Prepare an unsigned 106 test build only from the pinned signed 103 and matching engines."""
++"""Prepare an unsigned 107 test build only from the pinned signed 103 and matching engines."""
+ import argparse
+ import hashlib
+ import struct
+@@ -39,13 +39,13 @@
+                 field = pos + header + start + i * stride
+                 _, name, raw, _, _, dtype, value = struct.unpack_from("<IIIHBBI", data, field)
+                 if names[name] == "versionCode" and dtype == 16 and value == 103:
+-                    struct.pack_into("<I", result, field + 16, 106)
++                    struct.pack_into("<I", result, field + 16, 107)
+                     updated.add("code")
+                 if names[name] == "versionName" and dtype == 3 and raw == value and names[value] == "v1.1-R32":
+                     offset = string_base + struct.unpack_from("<I", data, offset_base + value * 4)[0] + 2
+                     if data[offset:offset+16] != "v1.1-R32".encode("utf-16-le"):
+                         raise ValueError("unexpected encoding")
+-                    result[offset:offset+16] = "v1.1-R35".encode("utf-16-le")
++                    result[offset:offset+16] = "v1.1-R36".encode("utf-16-le")
+                     updated.add("name")
+             break
+         pos += length
+@@ -73,8 +73,8 @@
+     with ZipFile(new_engine) as engine:
+         root, _ = parse_axml(engine.read(MANIFEST))
+         attrs = {k: v for _, k, v, _ in root["attrs"]}
+-        if (attrs["versionName"], attrs["versionCode"]) != ("v1.1-R35", "106"):
+-            raise ValueError("expected R35 release engine")
++        if (attrs["versionName"], attrs["versionCode"]) != ("v1.1-R36", "107"):
++            raise ValueError("expected R36 release engine")
+     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+         raw, aligned = Path(temp) / "raw.apk", Path(temp) / "aligned.apk"
+         with ZipFile(base) as original, ZipFile(raw, "w") as target:
+@@ -97,7 +97,7 @@
+                 if result.read(name) != (replace[name] if name in replace else original.read(name)):
+                     raise ValueError("mismatch: " + name)
+         aligned.rename(output)
+-        print("Verified", len(names) - 2, "unchanged entries. Unsigned R35 requires local R18 signing.")
++        print("Verified", len(names) - 2, "unchanged entries. Unsigned R36 requires local R18 signing.")
+ 
+ 
+ if __name__ == "__main__":
