@@ -1,0 +1,31 @@
+name: Attach verified CarMore 106 downloads
+on:
+  push:
+    tags: ['v1.1-R35']
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    if: github.repository == 'hongyu27/Carmore-Optimized-Version'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the two public downloads at the release tag and attach them
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          apk=CarMore-v1.1-R35-Release.apk
+          src=CarMore-engine-source-R35.zip
+          for file in "$apk" "$src" SHA256SUMS.txt; do
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$GITHUB_REPOSITORY/contents/delivery/R35/$file?ref=$GITHUB_SHA" > "$file"
+          done
+          printf '%s  %s\n' \
+            '2c6e71c55af231dcb072ded7233fa52186229d54ef171d668dc28189a72f800a' "$apk" \
+            '76ba8181075b2ab84d03986088fe728debf9d8c385cf730787f774f9d1b5112c' "$src" | cmp - SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$apk" "$src" SHA256SUMS.txt
