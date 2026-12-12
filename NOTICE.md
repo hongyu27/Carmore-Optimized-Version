@@ -1,5 +1,7 @@
 # 声明与第三方许可
 
+R32 的修改版 DiPlay 引擎源码随 [R32 交付包](delivery/CarMore-R32-download.zip) 分发，沿用 GPL-3.0。下文的 apk 目录和 0.2.22 修改记录对应历史 v1.0。
+
 ## 1. 本仓库内容
 
 - `src/`、`docs/`、`README.md`、`INSTALL.md` 等由本项目作者编写，采用 MIT 许可（见 LICENSE）。
