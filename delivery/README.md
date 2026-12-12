@@ -1,4 +1,18 @@
-# R32 文件怎么选
+# 106 交付文件
+
+[发布说明](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R35) · [使用教程](../INSTALL.md) · [开发交接](../项目交接单.md)
+
+| 文件 | 用途 |
+| --- | --- |
+| [CarMore-v1.1-R35-Release.apk](R35/CarMore-v1.1-R35-Release.apk) | 车主下载这一项即可。已用原证书签名。 |
+| [CarMore-engine-source-R35.zip](R35/CarMore-engine-source-R35.zip) | Android 引擎工程、合包脚本、测试和改动记录。已经包含 104–106 的修改。 |
+| [SHA256SUMS.txt](R35/SHA256SUMS.txt) | 核对上述两份文件。进入 R35 目录运行 `sha256sum -c SHA256SUMS.txt`，或在 Windows 用 `Get-FileHash` 对比。 |
+
+GitHub 自动生成的 Source code 压缩包是整个仓库的快照。要编译引擎，优先取单独的 engine-source 文件。源码包内的交接文字是打包时的记录，后续开发从仓库根目录的交接单开始。
+
+---
+
+## R32 原始基线与历史文件
 
 [打开 GitHub 发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R32)，点击正文中的文件链接。只安装车机应用时下载第一项即可。
 

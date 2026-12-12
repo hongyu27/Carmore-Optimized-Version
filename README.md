@@ -1,30 +1,36 @@
-# CarMore 优化版 · v1.1-R32（103）
+# CarMore 车机互联
 
-CarMore 把 iPhone 的 CarPlay 和安卓手机的 CarLife 放在同一个车机首页。iPhone 可以插线，也可以通过车机热点或 Wi-Fi 直连投屏。插线时优先走 USB。
+**在安卓车机上用 iPhone 导航、听歌，也能让安卓手机继续用 CarLife。** 打开 CarMore，首页只有两个手机入口。iPhone 可以插线，也能通过车机热点或 Wi-Fi 直连投屏。车机识别到插线的 iPhone 时优先走 USB。
 
-**[下载已签名的车机安装包](https://github.com/hongyu27/Carmore-Optimized-Version/raw/refs/tags/v1.1-R32/delivery/CarMore-v1.1-R32-Release.apk)** · [全部下载文件](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R32) · [安装与使用](INSTALL.md) · [文件用途](delivery/README.md)
+**v1.1-R35（106） · 2026-12-12 · 停车测试版**
 
-> R32 供停车试装。CarPlay 建议使用 Android 7.0 及以上车机。3,575 项电脑测试通过，尚未在 B9560 上完成 103 版实车复测。请先保留可用的旧安装包。
+[**下载车机安装包 APK**](https://github.com/hongyu27/Carmore-Optimized-Version/raw/refs/tags/v1.1-R35/delivery/R35/CarMore-v1.1-R35-Release.apk)　｜　[发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R35)　｜　[图文教程](INSTALL.md)　｜　[已知问题](KNOWN_ISSUES.md)　｜　[优化记录](CHANGELOG.md)
 
-## 第一次用
+> **升级前请看**　建议使用 Android 7.0 及以上车机。B9560 上的 104、105 已能通过两种无线方式出画面。105 仍出现音乐一播就停、USB 彻底断开后需要拔插。106 针对这两个问题做了调整，效果待实车确认。停车时安装和设置，保留原来可用的安装包。
 
-1. 把下载的 APK 复制到 U 盘，停车后在车机文件管理器中打开，按提示安装。已装同签名 102 的车机可直接尝试覆盖。
-2. iPhone 用户先用数据线接车机 USB 数据口，解锁手机，点「苹果手机」，按提示授权。安卓用户先在手机上打开 CarLife，再点「安卓手机」。
-3. 想改用无线 CarPlay，先拔线，在车机系统配对蓝牙，再到「设置 → 无线 CarPlay」选择首选手机和连接方式。[查看两种无线方式的具体步骤](INSTALL.md#无线-carplay)
+## 选一条适合你的连接方式
 
-## R32 有哪些变化
-
-| 使用场景 | 本次改动 |
+| 你想怎么用 | 从哪里开始 |
 | --- | --- |
-| 插线没有弹窗 | 分开处理已经授权、等待、拒绝和超时。系统已授权时可以直接连接。 |
-| 调大文字后画面模糊 | 调整传给 iPhone 的屏幕尺寸，保留同档视频像素。彻底断开再连后生效。 |
-| 弹窗有两层框、顶栏挡住画面 | 统一弹窗底框，投屏回到前台或关掉弹窗后重新请求全屏。 |
-| 无线连接卡住 | 分阶段记录蓝牙、网络和首帧等待，增加超时提示，可选首页蓝牙自动连接。 |
+| iPhone 插线，第一次先试通 | 解锁手机，用能传数据的线接车机 USB 数据口，点「苹果手机」。[连接步骤](INSTALL.md#有线-carplay) |
+| iPhone 不插线，车机有热点 | 在车机蓝牙配对后，进入「设置 → 无线 CarPlay」选「车机热点」。[无线设置](INSTALL.md#无线-carplay) |
+| iPhone 不插线，想用 Wi-Fi 直连 | 在同一页选「Wi-Fi 直连」，按提示开 Wi-Fi 和定位权限。无需填写热点密码。 |
+| 安卓手机 | 在手机上打开 CarLife，在车机点「安卓手机」，按两边提示操作。[CarLife 说明](INSTALL.md#安卓手机与-carlife) |
 
-[停车复测清单](docs/R32停车复测清单.md) · [验证范围及已知限制](docs/R32修复与验证.md) · [更新历史](CHANGELOG.md)
+## 106 值得试的三个地方
 
-## 维护与许可
+- **插线重进**　选「彻底断开」后保留数据线，再点「苹果手机」。程序会尝试重新识别刚才那部手机，遇到同样的投屏超时会提示下一步。
+- **无线声音**　先用默认的「CarPlay 增强」。可以切回「CarPlay 标准」，也可以让原车蓝牙负责播放。切换前请看[三种输出方式](INSTALL.md#无线声音输出)。
+- **地图和字体**　路名模糊可以换画质，图标太小可以调显示比例。两个选项分开保存，低配置车机可以优先选流畅。
 
-新云环境请从 **main** 读取[项目交接单](项目交接单.md)。[R32 引擎源码](https://github.com/hongyu27/Carmore-Optimized-Version/raw/refs/tags/v1.1-R32/delivery/CarMore-engine-source-R32.zip)含工程和合包脚本，重新制作安装包请看[构建与签名](docs/R32构建与签名.md)。仓库 `apk/` 保留的是 [v1.0 历史版本](INSTALL-v1.0.md)。
+| 主设置 | 画质调节 |
+| --- | --- |
+| ![设置中有独立的无线 CarPlay、显示比例和画质调节](docs/R34界面/settings-1024.png) | ![五档画质，从自动到超清](docs/R34界面/quality-1024.png) |
 
-项目脚本和文档采用 MIT 许可，CarPlay 引擎基于 [DiPlay](https://github.com/shihabal3amri/DiPlay)（GPL-3.0）。CarMore 外壳和 CarLife SDK 归各自权利人所有，仅供获授权的设备与场景使用。项目与 Apple、百度、比亚迪及 DiPlay 官方无隶属关系。详见 [NOTICE.md](NOTICE.md)。
+上图为 105 模拟车机大字体截图，106 沿用这两页布局。无线声音输出在「无线 CarPlay」里面。
+
+## 下载和继续开发
+
+车主只需安装一个已签名的 APK。开发者可下载 [106 引擎源码和合包脚本](https://github.com/hongyu27/Carmore-Optimized-Version/raw/refs/tags/v1.1-R35/delivery/R35/CarMore-engine-source-R35.zip)，或从仓库的 [delivery/R35](delivery/R35) 直接取文件。[文件与校验说明](delivery/README.md) · [项目交接单](项目交接单.md) · [停车测试与构建](docs/R35停车测试.md)
+
+CarPlay 引擎基于 [DiPlay](https://github.com/shihabal3amri/DiPlay)，沿用 GPL-3.0。原车机外壳和 CarLife SDK 归各自权利人所有，源码包不含它们的完整工程。仅供获授权的设备与场景使用。项目与 Apple、百度、比亚迪及 DiPlay 官方无隶属关系。[声明与许可](NOTICE.md)

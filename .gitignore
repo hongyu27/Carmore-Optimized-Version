@@ -7,3 +7,18 @@ _tools/
 *.tmp
 __pycache__/
 *.pyc
+
+# 私人签名材料、原始测试资料与本地工作目录
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.key
+*.rar
+*.gpg
+*.unsigned
+CarMore-CarPlay-*.txt
+CarMore-Private*
+*签名密钥*
+*交接密码*
+local.properties
