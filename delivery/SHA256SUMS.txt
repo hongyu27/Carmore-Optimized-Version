@@ -1,0 +1,3 @@
+780f596b05bf07e955315716aaeb4cfcbedfd4fced229ab650272110d2acaded  CarMore-v1.1-R32-Release.apk
+65c6877eb7dee0974622774f4ba685697e10eb8bec23aa8e39cb26429b073891  CarMore-R32-download.zip
+044f48625b20aa1c2f06ea6bfc0d13d6c0d7f30276379aab14d9705fc2c2763e  CarMore-engine-source-R32.zip

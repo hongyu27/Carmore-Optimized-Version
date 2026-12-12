@@ -2,7 +2,7 @@
 
 ## 先装到车机上
 
-1. 停好车，保留原来可用的安装包。到 [R32 发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R32) 下载 **CarMore-v1.1-R32-Release.apk**。该文件已签名，无需解压、重新签名或单独装引擎。
+1. 停好车，保留原来可用的安装包。到 [R32 发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R32) 下载 **[CarMore-v1.1-R32-Release.apk](https://github.com/hongyu27/Carmore-Optimized-Version/raw/refs/tags/v1.1-R32/delivery/CarMore-v1.1-R32-Release.apk)**。该文件已签名，无需解压、重新签名或单独装引擎。
 2. 用 U 盘把 APK 带到车机，在文件管理器点开。若系统询问是否允许安装，请先确认文件来自本项目。已装 102 时选择更新，保留设置。若签名冲突或禁止安装，拍下提示，先别卸载或清数据。
 3. 打开 CarMore，确认首页有「苹果手机」「安卓手机」。在「设置 → 诊断与日志」开启会话日志，导出后首行应显示 v1.1-R32 (103)。升级可能保留旧记录，请记下本次开始时间。
 

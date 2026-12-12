@@ -2,7 +2,7 @@
 
 CarMore 把 iPhone 的 CarPlay 和安卓手机的 CarLife 放在同一个车机首页。iPhone 可以插线，也可以通过车机热点或 Wi-Fi 直连投屏。插线时优先走 USB。
 
-**[下载已签名的车机安装包](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.1-R32/CarMore-v1.1-R32-Release.apk)** · [全部下载文件](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R32) · [安装与使用](INSTALL.md) · [文件用途](delivery/README.md)
+**[下载已签名的车机安装包](https://github.com/hongyu27/Carmore-Optimized-Version/raw/refs/tags/v1.1-R32/delivery/CarMore-v1.1-R32-Release.apk)** · [全部下载文件](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R32) · [安装与使用](INSTALL.md) · [文件用途](delivery/README.md)
 
 > R32 供停车试装。CarPlay 建议使用 Android 7.0 及以上车机。3,575 项电脑测试通过，尚未在 B9560 上完成 103 版实车复测。请先保留可用的旧安装包。
 
@@ -25,6 +25,6 @@ CarMore 把 iPhone 的 CarPlay 和安卓手机的 CarLife 放在同一个车机�
 
 ## 维护与许可
 
-新云环境请从 **main** 读取[项目交接单](项目交接单.md)。[R32 引擎源码](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.1-R32/CarMore-engine-source-R32.zip)含工程和合包脚本，重新制作安装包请看[构建与签名](docs/R32构建与签名.md)。仓库 `apk/` 保留的是 [v1.0 历史版本](INSTALL-v1.0.md)。
+新云环境请从 **main** 读取[项目交接单](项目交接单.md)。[R32 引擎源码](https://github.com/hongyu27/Carmore-Optimized-Version/raw/refs/tags/v1.1-R32/delivery/CarMore-engine-source-R32.zip)含工程和合包脚本，重新制作安装包请看[构建与签名](docs/R32构建与签名.md)。仓库 `apk/` 保留的是 [v1.0 历史版本](INSTALL-v1.0.md)。
 
 项目脚本和文档采用 MIT 许可，CarPlay 引擎基于 [DiPlay](https://github.com/shihabal3amri/DiPlay)（GPL-3.0）。CarMore 外壳和 CarLife SDK 归各自权利人所有，仅供获授权的设备与场景使用。项目与 Apple、百度、比亚迪及 DiPlay 官方无隶属关系。详见 [NOTICE.md](NOTICE.md)。
