@@ -1,0 +1,44 @@
+name: Attach verified CarMore 114 downloads
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    if: github.repository == 'hongyu27/Carmore-Optimized-Version' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the pinned tag and upload missing files to the R43 release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=v1.1-R43
+          commit=7efb9af8bc218f727d1ef17064f2b235799b9bdf
+          release="repos/$GITHUB_REPOSITORY/releases/480219424"
+          gh api "$release" | jq -e --arg tag "$tag" --arg sha "$commit" \
+            '.tag_name == $tag and .target_commitish == $sha and .draft == true'
+          git init -q
+          git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag"
+          test "$(git rev-parse FETCH_HEAD)" = "$commit"
+          apk=CarMore-v1.1-R43-Release.apk
+          src=CarMore-engine-source-R43.zip
+          pdf=CarMore-114-CarPlay.pdf
+          for file in "$apk" "$src" "$pdf" SHA256SUMS.txt; do
+            git show "$commit:delivery/R43/$file" > "$file"
+          done
+          echo 'e0794309f8b7dbc84e505c878d92f673f912ac0d5c6ed4194b95ebc1c80cae14  SHA256SUMS.txt' | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+          for file in "$apk" "$src" "$pdf" SHA256SUMS.txt; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            asset="$(gh api "$release/assets" | jq -r --arg name "$file" '.[] | select(.name == $name) | .id')"
+            if [ -z "$asset" ]; then
+              gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "$file"
+            fi
+            gh api "$release/assets" | jq -e --arg name "$file" --arg hash "$digest" \
+              'any(.[]; .name == $name and .state == "uploaded" and .digest == $hash)'
+          done
