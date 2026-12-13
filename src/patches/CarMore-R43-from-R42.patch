@@ -1,0 +1,1979 @@
+--- a/DiPlay-engine/enginehost/build.gradle.kts
++++ b/DiPlay-engine/enginehost/build.gradle.kts
+@@ -12,8 +12,8 @@
+         applicationId = "com.carmore.engine"
+         minSdk = 24
+         targetSdk = 28
+-        versionCode = 113
+-        versionName = "v1.1-R42"
++        versionCode = 114
++        versionName = "v1.1-R43"
+     }
+ 
+     buildTypes {
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/CarPlayDiagnostics.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/CarPlayDiagnostics.kt
+@@ -3,6 +3,7 @@
+ import android.content.Context
+ import android.content.Intent
+ import android.content.IntentFilter
++import android.media.AudioManager
+ import android.os.BatteryManager
+ import android.os.Build
+ import android.os.Debug
+@@ -77,8 +78,45 @@
+                 android.bluetooth.BluetoothProfile.STATE_DISCONNECTING -> "disconnecting"
+                 else -> "unknown"
+             }
+-            runCatching { append(app, formatEvent("music phone_playing=$playing car_a2dp_sink=$link")) }
++            val stage = "music phone_playing=$playing car_a2dp_sink=$link"
++            runCatching { append(app, formatEvent("$stage ${androidMusicVolume(app)}")) }
+         }
++    }
++
++    fun sampleBluetoothSignal(context: Context, playing: Boolean, peer: String) {
++        val relation = if (peer == "current" || peer == "other") peer else "unknown"
++        val stage = "music source=car_a2dp_signal playing=$playing peer=$relation"
++        if (!playing) return event(context, stage)
++        val app = context.applicationContext
++        val received = timestamp()
++        writer.execute {
++            if (!enabled(app)) return@execute
++            runCatching { append(app, formatEvent("$stage ${androidMusicVolume(app)}", received)) }
++        }
++    }
++
++    // Includes USB, so a user can compare the same system scale during both tests.
++    fun sampleStreamVolume(context: Context) {
++        val app = context.applicationContext
++        val received = timestamp()
++        writer.execute {
++            if (!enabled(app)) return@execute
++            runCatching { append(app, formatEvent("music stream_volume ${androidMusicVolume(app)}", received)) }
++        }
++    }
++
++    // Android STREAM_MUSIC only. The car's separate amplifier can have a different level.
++    private fun androidMusicVolume(app: Context): String {
++        val audio = runCatching { app.getSystemService(AudioManager::class.java) }.getOrNull()
++        fun read(query: AudioManager.() -> Any?) = runCatching { audio?.query() }.getOrNull() ?: "unknown"
++        val stream = AudioManager.STREAM_MUSIC
++        val volume = read { getStreamVolume(stream).takeIf { it >= 0 } }
++        val maximum = read { getStreamMaxVolume(stream).takeIf { it > 0 } }
++        val muted = read { isStreamMute(stream) }
++        val fixed = read { isVolumeFixed }
++        val mode = read { this.mode.takeIf { it >= 0 } }
++        return "android_music_volume=$volume android_music_max=$maximum android_muted=$muted " +
++            "android_fixed=$fixed android_mode=$mode"
+     }
+ 
+     fun sample(context: Context) {
+@@ -97,9 +135,11 @@
+         }
+     }
+ 
+-    private fun formatEvent(stage: String): String {
++    private fun timestamp() = "${System.currentTimeMillis()} elapsed=${SystemClock.elapsedRealtime()}"
++
++    private fun formatEvent(stage: String, time: String = timestamp()): String {
+         val singleLine = stage.replace('\r', ' ').replace('\n', ' ').take(200)
+-        return "${System.currentTimeMillis()} elapsed=${SystemClock.elapsedRealtime()} $singleLine\n"
++        return "$time $singleLine\n"
+     }
+ 
+     private fun append(context: Context, line: String) {
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/DiagnosticsActivity.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/DiagnosticsActivity.kt
+@@ -3,6 +3,10 @@
+ import android.app.Activity
+ import android.app.AlertDialog
+ import android.content.Intent
++import android.content.Context
++import android.net.Uri
++import android.os.Handler
++import android.os.Looper
+ import android.graphics.Typeface
+ import android.graphics.drawable.GradientDrawable
+ import android.os.Bundle
+@@ -23,6 +27,10 @@
+ 
+     private lateinit var content: LinearLayout
+     private lateinit var sessionSwitch: Switch
++    private lateinit var root: FrameLayout
++    private lateinit var menu: ScrollView
++    internal lateinit var checks: HeadUnitCheckSession
++        private set
+ 
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+@@ -34,8 +42,12 @@
+         val accent = if (dark) 0xFF5B8FD6.toInt() else 0xFF245A9C.toInt()
+         val outline = if (dark) 0xFF3A4452.toInt() else 0xFFA7B5C7.toInt()
+ 
+-        val root = FrameLayout(this).apply { setBackgroundColor(bg) }
++        window.statusBarColor = bg
++        window.navigationBarColor = bg
++        if (!dark) window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
++        root = FrameLayout(this).apply { setBackgroundColor(bg) }
+         val scroll = ScrollView(this).apply { isFillViewport = true }
++        menu = scroll
+         content = LinearLayout(this).apply {
+             orientation = LinearLayout.VERTICAL
+             setPadding(dp(24), dp(24), dp(24), dp(40))
+@@ -53,14 +65,26 @@
+             setTypeface(typeface, Typeface.BOLD)
+             setTextColor(text)
+         })
++        content.addView(Button(this).apply {
++            this.text = "车机配置检查"
++            textSize = 18f
++            setTypeface(typeface, Typeface.BOLD)
++            setTextColor(if (dark) bg else 0xFFFFFFFF.toInt())
++            background = GradientDrawable().apply {
++                cornerRadius = dp(14).toFloat()
++                setColor(accent)
++            }
++            minimumHeight = dp(54)
++            setOnClickListener { checks.start() }
++        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
+         content.addView(TextView(this).apply {
+-            this.text = "开启后记录连接阶段和资源采样。导出文件仅包含本应用的会话事件。"
++            this.text = "查看系统、网络和声音配置。只在本机预览，不改设置，不自动保存。"
+             textSize = 13f
+             setTextColor(secondary)
+-            setPadding(0, dp(4), 0, dp(16))
+-        })
+-
+-        sessionSwitch = switchRow("会话日志", "默认保存近期会话事件，可关闭。导出前会询问。",
++            setPadding(0, dp(8), 0, dp(20))
++        })
++
++        sessionSwitch = switchRow("会话日志", "记录近期连接事件和资源使用情况。日志单独导出。",
+             CarPlayDiagnostics.enabled(this), surface, text, secondary, outline)
+         sessionSwitch.setOnCheckedChangeListener { _, checked ->
+             try {
+@@ -75,15 +99,53 @@
+             this.text = "导出 CarPlay 诊断日志"
+             isAllCaps = false
+             textSize = 16f
+-            setTextColor(0xFFFFFFFF.toInt())
++            setTextColor(accent)
+             background = GradientDrawable().apply {
+                 cornerRadius = dp(14).toFloat()
+-                setColor(accent)
++                setColor(surface)
++                setStroke(dp(1), accent)
+             }
+             setPadding(dp(20), dp(12), dp(20), dp(12))
+             minimumHeight = dp(52)
+             setOnClickListener { confirmExport() }
+         })
++        checks = lastNonConfigurationInstance as? HeadUnitCheckSession ?: HeadUnitCheckSession(applicationContext)
++        checks.changed = { if (!isFinishing && !isDestroyed) showCheck() }
++        showCheck()
++    }
++
++    private fun showCheck() {
++        if (root.childCount > 1) root.removeViewAt(1)
++        menu.visibility = if (checks.visible) View.GONE else View.VISIBLE
++        if (!checks.visible) return
++        val preview = HeadUnitReportView(this, checks, { checks.back() }, { checks.start() }, ::pickDestination)
++        root.addView(preview)
++        preview.setOnScrollChangeListener { _, _, y, _, _ -> checks.scrollY = y }
++        val y = checks.scrollY
++        if (y > 0) preview.post { if (preview.parent == root) preview.scrollTo(0, y) }
++    }
++
++    private fun pickDestination() {
++        val report = checks.pick() ?: return
++        val picker = Intent(Intent.ACTION_CREATE_DOCUMENT)
++            .addCategory(Intent.CATEGORY_OPENABLE)
++            .setType("text/plain")
++            .putExtra(Intent.EXTRA_TITLE, "CarMore-Check-${report.capturedAt}.txt")
++        if (runCatching { startActivityForResult(picker, REQUEST_CHECK) }.isFailure)
++            checks.finishPicker(null, "车机未提供系统文件保存器，请重试。")
++    }
++
++    @Deprecated("Legacy CarMore shell uses Activity")
++    override fun onBackPressed() {
++        if (checks.visible) checks.back() else super.onBackPressed()
++    }
++
++    override fun onRetainNonConfigurationInstance(): Any = checks
++
++    override fun onDestroy() {
++        checks.changed = null
++        if (!isChangingConfigurations) checks.close()
++        super.onDestroy()
+     }
+ 
+     private fun confirmExport() {
+@@ -106,6 +168,11 @@
+     @Deprecated("Deprecated in Java")
+     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+         super.onActivityResult(requestCode, resultCode, data)
++        if (requestCode == REQUEST_CHECK) {
++            if (resultCode != RESULT_OK) checks.finishPicker(null)
++            else checks.finishPicker(data?.data, "保存失败，请重试。")
++            return
++        }
+         if (requestCode != REQUEST_EXPORT || resultCode != RESULT_OK) return
+         val uri = data?.data ?: return
+         Thread({
+@@ -166,5 +233,101 @@
+ 
+     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+ 
+-    private companion object { const val REQUEST_EXPORT = 82 }
++    private companion object {
++        const val REQUEST_EXPORT = 82
++        const val REQUEST_CHECK = 83
++    }
+ }
++
++/** Only retains the application, work and preview across a configuration change. */
++internal class HeadUnitCheckSession(private val app: Context) {
++    private val main = Handler(Looper.getMainLooper())
++    private var worker: Thread? = null
++    private var picking = false
++    private var closed = false
++    var changed: (() -> Unit)? = null
++    var scrollY = 0
++    var report: HeadUnitReport? = null
++        private set
++    var message = ""
++        private set
++    var scanning = false
++        private set
++    val busy get() = worker != null || picking
++    val visible get() = scanning || report != null || message.isNotEmpty()
++
++    fun start(scan: (Context) -> HeadUnitReport = { HeadUnitCheck.scan(it) }) {
++        if (busy || closed) return
++        scanning = true
++        message = ""
++        run("carmore-check", { scan(app) }) { result ->
++            scanning = false
++            if (result.isSuccess) {
++                report = result.getOrThrow()
++                scrollY = 0
++            } else message = if (report == null) "检查失败，请重试。" else "检查失败，仍显示上次的结果。"
++        }
++    }
++
++    fun pick(): HeadUnitReport? {
++        if (busy || closed) return null
++        val snapshot = report ?: return null
++        picking = true
++        message = ""
++        changed?.invoke()
++        return snapshot
++    }
++
++    fun finishPicker(uri: Uri?, error: String = "") {
++        if (!picking || closed) return
++        picking = false
++        val snapshot = report ?: return
++        if (uri == null || uri.scheme != "content") {
++            message = error
++            changed?.invoke()
++            return
++        }
++        message = "正在保存…"
++        run("carmore-check-export", {
++            val bytes = snapshot.toText().toByteArray(Charsets.UTF_8)
++            val stream = app.contentResolver.openOutputStream(uri, "wt") ?: throw IOException()
++            stream.use { it.write(bytes) }
++        }) { message = if (it.isSuccess) "配置已保存。" else "保存失败，请重试。" }
++    }
++
++    private fun <T> run(name: String, work: () -> T, done: (Result<T>) -> Unit) {
++        val task = Thread({
++            val self = Thread.currentThread()
++            val result = runCatching(work)
++            main.post {
++                if (!closed && worker === self) {
++                    worker = null
++                    done(result)
++                    changed?.invoke()
++                }
++            }
++        }, name)
++        worker = task
++        task.start()
++        changed?.invoke()
++    }
++
++    fun back() {
++        if (busy && !scanning) return
++        if (scanning) {
++            worker?.interrupt()
++            worker = null
++            scanning = false
++        } else report = null
++        message = ""
++        scrollY = 0
++        changed?.invoke()
++    }
++
++    fun close() {
++        closed = true
++        if (scanning) worker?.interrupt()
++        worker = null
++        report = null
++    }
++}
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineHostActivity.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineHostActivity.kt
+@@ -511,21 +511,6 @@
+         if (hasAppleUsbDevice() || !WirelessCarPlaySettings.read(this).enabled) CarPlayTransport.WIRED
+         else CarPlayTransport.WIRELESS
+ 
+-    private fun missingWirelessPermissions(settings: WirelessCarPlaySettings): List<String> = buildList {
+-        if (Build.VERSION.SDK_INT >= 31) add(Manifest.permission.BLUETOOTH_CONNECT)
+-        if (settings.useWifiDirect) {
+-            if (Build.VERSION.SDK_INT >= 33 && applicationInfo.targetSdkVersion >= 33) {
+-                add(Manifest.permission.NEARBY_WIFI_DEVICES)
+-            } else {
+-                add(Manifest.permission.ACCESS_COARSE_LOCATION)
+-                add(Manifest.permission.ACCESS_FINE_LOCATION)
+-            }
+-        }
+-        if (Build.VERSION.SDK_INT >= 37 && applicationInfo.targetSdkVersion >= 37) {
+-            add(Manifest.permission.ACCESS_LOCAL_NETWORK)
+-        }
+-    }.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+-
+     private fun beginConnection() {
+         if (manualDisconnect || destroyRequested || permissionTransport != null ||
+             state == State.STARTING || state == State.CONNECTED) return
+@@ -707,7 +692,8 @@
+             val prepared = if (!canStart || Thread.currentThread().isInterrupted) null else runCatching {
+                 val identity = loadEngineIdentity()
+                 EnginePersistence.applyPendingPairingReset(applicationContext)
+-                identity to EnginePersistence.loadPairings(applicationContext)
++                val audio = settings.audioPlan(transport == CarPlayTransport.WIRELESS).prepareVoice()
++                Triple(identity, EnginePersistence.loadPairings(applicationContext), audio)
+             }
+             mainHandler.post {
+                 if (!isCurrent(id)) return@post
+@@ -752,7 +738,7 @@
+                     if (waitingForRadio) retryWhenRadioReady()
+                     return@post
+                 }
+-                val (identity, pairings) = prepared?.getOrElse {
++                val (identity, pairings, audio) = prepared?.getOrElse {
+                     fail("CarPlay 身份或配对记录初始化失败：${it.javaClass.simpleName}")
+                     return@post
+                 } ?: return@post
+@@ -764,7 +750,7 @@
+                 CarPlayDiagnostics.event(this, "display pixels=${display.widthPixels}x${display.heightPixels} scale=$scale " +
+                     "physical_mm=${display.widthPhysicalMm}x${display.heightPhysicalMm} quality=$quality " +
+                     "panel=${width}x$height low_ram=$lowRam fps=${display.fps}")
+-                createController(id, transport, settings, setup.credentials, identity, pairings, display, refresh)
++                createController(id, transport, settings, setup.credentials, identity, pairings, display, refresh, audio)
+             }
+         }
+     }
+@@ -780,6 +766,7 @@
+         pairings: PairingStore,
+         mainDisplay: AirPlayDisplayConfig,
+         previousPhone: UsbNode?,
++        audio: AudioPlan,
+     ) {
+         startKeepAliveService()
+         appendLog("startSession transport=$transport attempts=$retryAttempts")
+@@ -790,12 +777,10 @@
+         val app = applicationContext
+         val playback = PlaybackDiagnostics { CarPlayDiagnostics.event(app, it) }
+         val wireless = transport == CarPlayTransport.WIRELESS
+-        val audio = settings.audioPlan(wireless)
+         connectedSettings = settings.takeIf { wireless }
+         holdAudioFocus = audio.holdFocus
+         val trigger = if (audio.useCarBluetooth) CarMusicTrigger() else null
+         musicTrigger = trigger
+-        CarPlayDiagnostics.event(app, "audio route=${audio.choice?.name ?: "USB"} isolate=${audio.isolate} car_bluetooth=${audio.useCarBluetooth} prefer_carplay=${audio.preferCarPlay}")
+         val runtimeConfig = CarPlayRuntimeConfig(
+             mfiTarget = target,
+             identification = Iap2IdentificationConfig(
+@@ -839,6 +824,11 @@
+             icons = emptyList(),
+         ))
+ 
++        @Suppress("DEPRECATION")
++        val build = runCatching { packageManager.getPackageInfo(packageName, 0).versionCode }.getOrDefault(0)
++        CarPlayDiagnostics.event(app, "audio route=${audio.choice?.name ?: "USB"} isolate=${audio.isolate} " +
++            "car_bluetooth=${audio.useCarBluetooth} prefer_carplay=${audio.preferCarPlay} " +
++            "build=$build mic_opus=${airPlayConfig.microphoneOpus}")
+         val mediaSink = AndroidMediaSink(
+             surface = videoSurface,
+             videoWidth = mainDisplay.widthPixels,
+@@ -855,6 +845,7 @@
+                 val now = SystemClock.elapsedRealtime()
+                 trigger?.update(false, playing, now)
+                 playback.changed(false, playing, now)
++                if (playing) CarPlayDiagnostics.sampleStreamVolume(app)
+             },
+         ).also { sink = it }
+         mediaSink.setVideoDiagnosticHandler(SCREEN_TYPE_MAIN) { message ->
+@@ -1611,6 +1602,11 @@
+                         owner.activeAirPlaySession() === session) heldSink?.keepMediaFocus(true)
+                 }
+             }
++            override fun onAudioRouteDiagnostic(session: AirPlaySession, event: String) {
++                if (heldController === owner && heldTransport == CarPlayTransport.WIRELESS) {
++                    appContextRef?.let { CarPlayDiagnostics.event(it, "audio_route $event") }
++                }
++            }
+             override fun onSessionEnded(session: AirPlaySession) = queueHeldRetry(owner)
+         }) { status ->
+             if (status is CarPlayStatus.Failed) queueHeldRetry(owner)
+@@ -1747,6 +1743,13 @@
+         private var connectedNode: UsbNode? = null
+         @Volatile private var lastManualUsbClose = 0L
+         @Volatile private var lastController: CarPlayController? = null
++        internal fun musicBroadcastPeer(device: android.bluetooth.BluetoothDevice?): String {
++            val current = lastController ?: return "unknown"
++            if (device == null) return "unknown"
++            val same = runCatching { current.isMusicBroadcastFromCurrentPhone(device) }.getOrNull()
++            if (current !== lastController) return "unknown"
++            return when (same) { true -> "current"; false -> "other"; null -> "unknown" }
++        }
+         @Volatile private var heldController: CarPlayController? = null
+         @Volatile private var heldSink: AndroidMediaSink? = null
+         private var heldTransport: CarPlayTransport? = null
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineKeepAliveService.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineKeepAliveService.kt
+@@ -5,6 +5,7 @@
+ import android.app.NotificationManager
+ import android.app.PendingIntent
+ import android.app.Service
++import android.bluetooth.BluetoothDevice
+ import android.content.BroadcastReceiver
+ import android.content.Context
+ import android.content.Intent
+@@ -52,8 +53,10 @@
+     private var musicReceiverRegistered = false
+     private val musicReceiver = object : BroadcastReceiver() {
+         override fun onReceive(context: Context, intent: Intent) {
++            if (!musicReceiverRegistered) return
+             val playing = runCatching { carBluetoothPlaying(intent) }.getOrNull() ?: return
+-            CarPlayDiagnostics.event(context, "music source=car_a2dp_signal playing=$playing")
++            val peer = broadcastPeer(intent) { EngineHostActivity.musicBroadcastPeer(it) }
++            CarPlayDiagnostics.sampleBluetoothSignal(context, playing, peer)
+         }
+     }
+ 
+@@ -145,6 +148,14 @@
+             }
+         }
+ 
++        // Compare while this session is current. Never retain the Intent or device on the writer.
++        internal fun broadcastPeer(intent: Intent, identify: (BluetoothDevice) -> String): String {
++            @Suppress("DEPRECATION")
++            return runCatching {
++                intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)?.let(identify)
++            }.getOrNull() ?: "unknown"
++        }
++
+         private const val CHANNEL = "carmore_engine_keepalive"
+         private const val NOTIFICATION_ID = 0x0CA7
+     }
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/HeadUnitCheck.kt
+@@ -0,0 +1,219 @@
++package com.carmore.app
++
++import android.Manifest
++import android.app.ActivityManager
++import android.bluetooth.BluetoothManager
++import android.content.Context
++import android.content.pm.PackageManager
++import android.hardware.usb.UsbManager
++import android.media.AudioDeviceInfo
++import android.media.AudioManager
++import android.media.MediaCodecList
++import android.media.MediaFormat
++import android.net.wifi.WifiManager
++import android.os.Build
++import android.os.StatFs
++import com.shilapi.xcertplay.media.OpusEncoderSupport
++import com.shilapi.xcertplay.network.CarHotspotStatus
++import java.text.SimpleDateFormat
++import java.util.Date
++import java.util.Locale
++
++internal data class HeadUnitSection(val title: String, val rows: List<Pair<String, String>>)
++
++internal data class HeadUnitReport(val capturedAt: Long, val sections: List<HeadUnitSection>) {
++    // Export the displayed snapshot. No new measurements while the system picker is open.
++    fun toText() = buildString {
++        appendLine("CarMore 车机配置检查")
++        appendLine(SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.ROOT).format(Date(capturedAt)))
++        for (section in sections) {
++            appendLine()
++            appendLine("【${section.title}】")
++            for ((label, value) in section.rows) appendLine("$label  $value")
++        }
++    }
++}
++
++/** Explicit, read-only, off the UI thread. Never start Wi-Fi, open a device or capture sound. */
++internal object HeadUnitCheck {
++    private const val UNKNOWN = "无法读取"
++
++    internal fun read(block: () -> String?): String =
++        runCatching(block).getOrNull()?.takeIf { it.isNotBlank() } ?: UNKNOWN
++
++    private fun yes(value: Boolean) = if (value) "是" else "否"
++    private fun on(value: Boolean) = if (value) "已开启" else "已关闭"
++    private fun available(value: Boolean) = if (value) "系统已列出" else "系统未列出"
++    private fun mib(bytes: Long) = "${bytes / 1_048_576} MB"
++
++    // Only short product labels. Do not read Build.SERIAL, fingerprint, host name or device name.
++    internal fun modelField(raw: String?): String {
++        if (raw == null || raw.isBlank() || raw == Build.UNKNOWN ||
++            !Regex("[\\p{L}0-9_ .()+/-]{1,48}").matches(raw) ||
++            Regex("(?i)[a-z0-9]{17}|[0-9]{9}|(?:[0-9]{1,3}\\.){3}[0-9]{1,3}|(?:[0-9a-f]{2}-){5}[0-9a-f]{2}").containsMatchIn(raw)
++        ) return "未显示"
++        return raw.trim()
++    }
++
++    internal fun volumeLabel(current: Int, maximum: Int) =
++        if (maximum > 0 && current in 0..maximum) "$current / $maximum 格" else UNKNOWN
++
++    private fun deviceType(type: Int) = when (type) {
++        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "内置扬声器"
++        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "听筒"
++        AudioDeviceInfo.TYPE_BUILTIN_MIC -> "内置麦克风"
++        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "蓝牙媒体"
++        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "蓝牙通话"
++        AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET -> "有线耳机"
++        AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_ACCESSORY, AudioDeviceInfo.TYPE_USB_HEADSET -> "USB"
++        AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_HDMI_ARC -> "HDMI"
++        AudioDeviceInfo.TYPE_BUS -> "音频总线"
++        AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_LINE_DIGITAL -> "线路"
++        else -> "其他"
++    }
++
++    private fun androidAudio(audio: AudioManager?): HeadUnitSection {
++        val stream = AudioManager.STREAM_MUSIC
++        fun from(query: AudioManager.() -> String?) = read { audio?.query() }
++        fun ports(flag: Int) = from {
++            getDevices(flag).map { deviceType(it.type) }.distinct().sorted().joinToString("、").ifBlank { "系统未列出" }
++        }
++        val volume = from { volumeLabel(getStreamVolume(stream), getStreamMaxVolume(stream)) }
++        val mute = runCatching { audio?.isStreamMute(stream) }.getOrNull()
++        val fixed = runCatching { audio?.isVolumeFixed }.getOrNull()
++        return HeadUnitSection("当前声音设置", listOf(
++            "系统媒体音量" to volume,
++            "静音 / 固定音量" to listOf(mute, fixed).joinToString(" / ") { it?.let(::yes) ?: UNKNOWN },
++            "声音模式" to from { when (mode) {
++                AudioManager.MODE_NORMAL -> "正常"
++                AudioManager.MODE_RINGTONE -> "来电"
++                AudioManager.MODE_IN_CALL -> "通话"
++                AudioManager.MODE_IN_COMMUNICATION -> "语音通信"
++                else -> "其他"
++            } },
++            "可用输出" to ports(AudioManager.GET_DEVICES_OUTPUTS),
++            "可用输入" to ports(AudioManager.GET_DEVICES_INPUTS),
++            "音量提示" to when {
++                mute == true -> "系统媒体已静音。停车后先检查静音键。"
++                fixed == true -> "系统采用固定音量，请在原车对应的音源中调节。"
++                else -> "格数不代表原车功放音量。可用接口也不能证明实际音源。"
++            },
++        ))
++    }
++
++    private fun audioSupport(app: Context, audio: AudioManager?): HeadUnitSection {
++        val codecs = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }.getOrNull()
++        fun codec(mime: String, encoder: Boolean = false): Boolean? = runCatching {
++            codecs?.any { it.isEncoder == encoder && it.supportedTypes.any { s -> s.equals(mime, true) } }
++        }.getOrNull()
++        fun property(key: String, unit: String) = read {
++            audio?.getProperty(key)?.toIntOrNull()?.takeIf { it > 0 }?.let { "$it $unit" }
++        }
++        val systemOpus = codec(MediaFormat.MIMETYPE_AUDIO_OPUS, true)
++        val voice = runCatching { OpusEncoderSupport.isAvailable() }.getOrNull()
++        return HeadUnitSection("无线音频能力", listOf(
++            "Opus 语音编码" to when {
++                voice == false -> "未确认可用，保留原语音格式"
++                voice == null -> UNKNOWN
++                systemOpus == true -> "系统列出编码器"
++                systemOpus == false -> "软件编码自测通过"
++                else -> "可用，来源未确认"
++            },
++            "音乐 AAC 解码" to (codec(MediaFormat.MIMETYPE_AUDIO_AAC)?.let(::available) ?: UNKNOWN),
++            "语音 Opus 解码" to (codec(MediaFormat.MIMETYPE_AUDIO_OPUS)?.let(::available) ?: UNKNOWN),
++            "麦克风权限" to read { if (app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
++                PackageManager.PERMISSION_GRANTED) "已授权" else "未授权" },
++            "默认输出采样率" to property(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE, "Hz"),
++            "默认缓冲区" to property(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER, "帧"),
++        ))
++    }
++
++    private fun wireless(app: Context): HeadUnitSection {
++        val settings = runCatching { WirelessCarPlaySettings.read(app) }.getOrNull()
++        val wifi = runCatching { app.getSystemService(WifiManager::class.java) }.getOrNull()
++        return HeadUnitSection("无线连接与播放偏好", listOf(
++            "无线 CarPlay" to read { settings?.let { on(it.enabled) } },
++            "已选方式" to read { settings?.let { if (it.useWifiDirect) "Wi-Fi 直连" else "车机热点" } },
++            "声音输出" to read { settings?.sound?.title },
++            "用原车蓝牙播放" to read { settings?.let { on(it.useCarBluetooth) } },
++            "已选方式所需权限" to read {
++                settings?.let {
++                    val missing = app.missingWirelessPermissions(it)
++                    if (missing.isEmpty()) "无线运行时权限齐全" else missing.map { permission ->
++                        when (permission) {
++                            Manifest.permission.BLUETOOTH_CONNECT -> "蓝牙连接"
++                            Manifest.permission.NEARBY_WIFI_DEVICES -> "附近的 Wi-Fi 设备"
++                            Manifest.permission.ACCESS_LOCAL_NETWORK -> "本地网络"
++                            else -> "定位权限"
++                        }
++                    }.distinct().joinToString("、", prefix = "缺少")
++                }
++            },
++            "系统蓝牙开关" to read { app.getSystemService(BluetoothManager::class.java)?.adapter?.let { on(it.isEnabled) } },
++            "车机热点状态" to read { CarHotspotStatus.isEnabled(app)?.let(::on) },
++            "Wi-Fi 客户端" to read { wifi?.let { on(it.isWifiEnabled) } },
++            "支持 5 GHz" to read { wifi?.let { yes(it.is5GHzBandSupported) } },
++            "Wi-Fi 直连能力" to read { available(app.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)) },
++            "说明" to "客户端开关和 5 GHz 能力均不代表热点已开启。",
++        ))
++    }
++
++    private fun usb(app: Context): HeadUnitSection {
++        val manager = runCatching { app.getSystemService(UsbManager::class.java) }.getOrNull()
++        // Device names and USB serials are not report fields. Apple vendor ID alone cannot identify an iPhone.
++        val devices = runCatching { manager?.deviceList?.values?.toList() }.getOrNull()
++        val apple = runCatching { devices?.filter { it.vendorId == EngineHostActivity.APPLE_VENDOR_ID } }.getOrNull()
++        return HeadUnitSection("USB 连接", listOf(
++            "USB 主机能力" to read { available(app.packageManager.hasSystemFeature(PackageManager.FEATURE_USB_HOST)) },
++            "可见 USB 设备" to read { devices?.let { "${it.size} 个" } },
++            "苹果 USB 设备" to read { apple?.let { "${it.size} 个" } },
++            "应用 USB 授权" to read {
++                when {
++                    apple == null || manager == null -> null
++                    apple.isEmpty() -> "未检测到苹果 USB 设备"
++                    else -> "${apple.count { manager.hasPermission(it) }} / ${apple.size} 已授权"
++                }
++            },
++        ))
++    }
++
++    private fun display(app: Context): HeadUnitSection = HeadUnitSection("屏幕与投屏", listOf(
++        "应用显示区域" to read { app.resources.displayMetrics.run { "$widthPixels × $heightPixels 像素" } },
++        "逻辑密度" to read { "${app.resources.displayMetrics.densityDpi} dpi" },
++        "画质 / 比例" to read { "${CarPlayQuality.read(app).title} / ${CarPlayDisplayScale.read(app)}%" },
++        "H.264 解码" to read {
++            available(MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { c ->
++                !c.isEncoder && c.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }
++            })
++        },
++    ))
++
++    @Suppress("DEPRECATION")
++    private fun system(app: Context): HeadUnitSection {
++        val service = runCatching { app.getSystemService(ActivityManager::class.java) }.getOrNull()
++        return HeadUnitSection("车机系统", listOf(
++            "型号" to read { modelField(Build.MODEL) },
++            "硬件平台" to read { modelField(Build.HARDWARE) },
++            "Android" to read { "${modelField(Build.VERSION.RELEASE)} · API ${Build.VERSION.SDK_INT}" },
++            "应用版本" to read { app.packageManager.getPackageInfo(app.packageName, 0).let {
++                "${modelField(it.versionName)} (${it.versionCode})" } },
++            "处理器架构" to read { Build.SUPPORTED_ABIS.firstOrNull()?.let(::modelField) },
++            "可用 / 总内存" to read { service?.let {
++                val memory = ActivityManager.MemoryInfo().apply { it.getMemoryInfo(this) }
++                if (memory.totalMem > 0) "${mib(memory.availMem)} / ${mib(memory.totalMem)}" else null
++            } },
++            "低内存设备" to read { service?.let { yes(it.isLowRamDevice) } },
++            "存储剩余" to read { mib(StatFs(app.filesDir.absolutePath).availableBytes) },
++        ))
++    }
++
++    // Keep the API groups independent so a vendor-specific failure leaves other results usable.
++    fun scan(context: Context): HeadUnitReport {
++        val app = context.applicationContext
++        val audio = runCatching { app.getSystemService(AudioManager::class.java) }.getOrNull()
++        return HeadUnitReport(System.currentTimeMillis(), listOf(
++            RecentAudioCheck.read(app), androidAudio(audio), audioSupport(app, audio),
++            wireless(app), usb(app), display(app), system(app),
++        ))
++    }
++}
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/HeadUnitReportView.kt
+@@ -0,0 +1,147 @@
++package com.carmore.app
++
++import android.content.Context
++import android.graphics.Typeface
++import android.graphics.drawable.GradientDrawable
++import android.view.Gravity
++import android.view.View
++import android.view.ViewGroup.LayoutParams.MATCH_PARENT
++import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
++import android.widget.Button
++import android.widget.LinearLayout
++import android.widget.ProgressBar
++import android.widget.ScrollView
++import android.widget.TextView
++import java.text.SimpleDateFormat
++import java.util.Date
++import java.util.Locale
++import kotlin.math.roundToInt
++
++/** The report is an in-memory preview. The system document picker is the only way to save it. */
++internal class HeadUnitReportView(
++    context: Context,
++    state: HeadUnitCheckSession,
++    back: () -> Unit,
++    refresh: () -> Unit,
++    save: () -> Unit,
++) : ScrollView(context) {
++    private val dark = SettingsTheme.isDark(context)
++    private val ink = if (dark) 0xffedf2fa.toInt() else 0xff192637.toInt()
++    private val muted = if (dark) 0xffadbccf.toInt() else 0xff52637a.toInt()
++    private val accent = if (dark) 0xff9ec8ff.toInt() else 0xff235b9b.toInt()
++    private val line = if (dark) 0xff354254.toInt() else 0xffdce4ee.toInt()
++    private val surface = if (dark) 0xff1b222e.toInt() else 0xfffafcff.toInt()
++    private val widthDp = resources.configuration.screenWidthDp
++    private val scale = resources.configuration.fontScale.coerceAtLeast(1f)
++    private val wide = widthDp >= 860 && widthDp >= 750 * scale
++    private val narrow = widthDp < 460 * scale
++    private val gap = dp(12)
++    private val edge = if (narrow) gap else dp(22)
++
++    private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
++    private fun group(vertical: Boolean) = LinearLayout(context).apply {
++        orientation = if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
++        isBaselineAligned = false
++    }
++    private fun label(value: String, size: Int, color: Int, bold: Boolean = false) = TextView(context).apply {
++        text = value
++        textSize = size.toFloat()
++        setTextColor(color)
++        if (bold) setTypeface(typeface, Typeface.BOLD)
++    }
++    private fun shape(color: Int) = GradientDrawable().apply {
++        setColor(color)
++        cornerRadius = dp(14).toFloat()
++        if (color == surface) setStroke(dp(1), line)
++    }
++    private fun action(title: String, enabled: Boolean, primary: Boolean = false, click: () -> Unit) =
++        Button(context).apply {
++            text = title
++            isAllCaps = false
++            textSize = 15f
++            minimumHeight = dp(48)
++            minWidth = 0
++            setPadding(dp(6), dp(8), dp(6), dp(8))
++            background = shape(if (primary) accent else surface)
++            setTextColor(if (!primary) accent else if (dark) 0xff112139.toInt() else 0xffffffff.toInt())
++            isEnabled = enabled
++            alpha = if (enabled) 1f else 0.55f
++            setOnClickListener { if (isEnabled) click() }
++        }
++
++    init {
++        isFillViewport = true
++        contentDescription = "车机配置预览"
++        val body = group(true)
++        body.setPadding(edge, gap, edge, edge)
++        addView(body, MATCH_PARENT, WRAP_CONTENT)
++        val header = group(false).apply { gravity = Gravity.CENTER_VERTICAL }
++        header.addView(action(if (state.scanning) "取消" else "返回", !state.busy || state.scanning, click = back),
++            LinearLayout.LayoutParams(dp(72), WRAP_CONTENT))
++        header.addView(label("车机配置检查", 21, ink, true).apply { setPaddingRelative(gap, 0, 0, 0) },
++            LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++        body.addView(header)
++        val report = state.report
++        if (state.scanning) {
++            body.addView(ProgressBar(context), LinearLayout.LayoutParams(dp(44), dp(44)).apply {
++                gravity = Gravity.CENTER_HORIZONTAL
++                topMargin = dp(44)
++            })
++            body.addView(label("正在读取车机配置…", 16, muted).apply {
++                gravity = Gravity.CENTER
++                setPadding(0, gap, 0, 0)
++            })
++        } else {
++            val actions = group(false)
++            actions.addView(action("重新检查", !state.busy, click = refresh),
++                LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
++            if (report != null) actions.addView(action("导出配置", !state.busy, true, save),
++                LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { marginStart = gap })
++            if (widthDp >= 700 * scale) header.addView(actions, dp(280), WRAP_CONTENT)
++            else body.addView(actions, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = gap })
++            if (state.message.isNotEmpty()) body.addView(label(state.message, 15, accent, true).apply {
++                setPadding(0, gap, 0, 0)
++                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
++            })
++            if (report != null) {
++                val date = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(Date(report.capturedAt))
++                body.addView(label("$date  ·  只导出本页内容，含车机型号，不含原始日志。分享前请核对。", 13, muted)
++                    .apply { setPadding(0, gap, 0, 0) })
++                val columns = group(false)
++                body.addView(columns)
++                val lanes = List(if (wide) 2 else 1) { index ->
++                    group(true).also {
++                        columns.addView(it, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
++                            if (index != 0) marginStart = gap
++                        })
++                    }
++                }
++                report.sections.forEachIndexed { index, section ->
++                    lanes[index % lanes.size].addView(sectionCard(section),
++                        LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = gap })
++                }
++            }
++        }
++    }
++
++    private fun sectionCard(section: HeadUnitSection) = group(true).apply {
++        background = shape(surface)
++        setPadding(gap, gap, gap, dp(6))
++        addView(label(section.title, 16, accent, true).apply { setPadding(0, 0, 0, dp(6)) })
++        for ((key, value) in section.rows) {
++            addView(View(context).apply { setBackgroundColor(line) }, MATCH_PARENT, dp(1))
++            val row = group(narrow)
++            row.setPadding(0, dp(7), 0, dp(7))
++            val name = label(key, 13, muted)
++            val result = label(value, 14, ink)
++            if (narrow) {
++                row.addView(name)
++                row.addView(result)
++            } else {
++                row.addView(name, LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.36f))
++                row.addView(result, LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.64f).apply { marginStart = gap })
++            }
++            addView(row)
++        }
++    }
++}
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/RecentAudioCheck.kt
+@@ -0,0 +1,184 @@
++package com.carmore.app
++
++import android.content.Context
++import java.io.File
++
++private fun String.field(name: String) = substringAfter(" $name=", "").substringBefore(' ')
++
++/** Read on the report worker. No exported log text, device identifiers or playback controls. */
++internal object RecentAudioCheck {
++    private const val TITLE = "最近一次 CarPlay 音乐检查"
++
++    @Suppress("DEPRECATION")
++    fun read(context: Context): HeadUnitSection {
++        if (!CarPlayDiagnostics.enabled(context)) return unavailable("诊断日志已关闭")
++        return runCatching {
++            val build = context.packageManager.getPackageInfo(context.packageName, 0).versionCode
++            File(context.filesDir, "carplay-session.log").useLines { summarize(it, build) }
++        }.getOrElse { unavailable() }
++    }
++
++    private fun unavailable(status: String = "暂无本版记录") = HeadUnitSection(TITLE, listOf(
++        "状态" to status,
++        "下一步" to "开启诊断后，停车重连 CarPlay，播放音乐 15 秒再查看。",
++    ))
++
++    internal fun summarize(lines: Sequence<String>, build: Int): HeadUnitSection {
++        var transport = ""
++        var network = ""
++        var current: Evidence? = null
++        var ended = false
++        for (line in lines) {
++            val event = line.substringAfter(" elapsed=", "").substringAfter(' ', "")
++            when {
++                event.startsWith("attempt transport=") || event.startsWith("begin transport=") ||
++                    event.startsWith("held_wireless_retry ") || event.startsWith("held_wired_retry ") -> {
++                    // Never reuse a previous attempt if initialization failed or the file rotated.
++                    transport = if (event.startsWith("attempt ")) event.field("transport") else ""
++                    network = ""
++                    current = null
++                    ended = false
++                }
++                event.startsWith("wireless_setup ") -> network = event.field("mode")
++                event.startsWith("audio route=") -> {
++                    val route = event.field("route")
++                    val connection = when {
++                        transport == "WIRED" && route == "USB" -> "USB 有线"
++                        transport == "WIRELESS" && route in setOf("ENHANCED", "STANDARD", "BLUETOOTH") ->
++                            when (network) {
++                                "direct" -> "无线（Wi-Fi 直连）"
++                                "hotspot" -> "无线（车机热点）"
++                                else -> "无线"
++                            }
++                        else -> null
++                    }
++                    val marked = build > 0 && event.field("build") == build.toString() &&
++                        event.field("mic_opus").toBooleanStrictOrNull() != null
++                    current = if (!ended && connection != null && marked)
++                        Evidence(connection, route == "BLUETOOTH" || event.field("car_bluetooth") == "true")
++                    else null
++                    transport = "" // Require a fresh attempt marker before accepting another route.
++                }
++                event.startsWith("disconnect manual ") || event.startsWith("session ended ") ||
++                    event.startsWith("connection stopped ") || event == "keep_alive stopped" -> ended = true
++                !ended -> current?.accept(event)
++            }
++        }
++        return current?.section() ?: unavailable()
++    }
++
++    private class Evidence(private val connection: String, private val bluetoothSelected: Boolean) {
++        private var phonePlayed = false
++        private var accepted = false
++        private var declined = false
++        private var started = false
++        private var received = false
++        private var advancing = false
++        private var linked = false
++        private var playbackVolume = "未记录"
++        private var voice: String? = null
++        private var buffer: String? = null
++        private var localId: String? = null
++        private val signals = linkedSetOf<String>()
++
++        fun accept(event: String) {
++            if (event.startsWith("music phone_playing=true ") ||
++                event.startsWith("music stream_volume ") ||
++                event.startsWith("music source=car_a2dp_signal playing=true peer=current ")) {
++                val value = event.field("android_music_volume").toIntOrNull()
++                val maximum = event.field("android_music_max").toIntOrNull()
++                if (value != null && maximum != null && maximum in 1..10000 && value in 0..maximum) {
++                    playbackVolume = HeadUnitCheck.volumeLabel(value, maximum) +
++                        if (event.field("android_muted") == "true") " · 已静音" else ""
++                }
++            }
++            when {
++                event.startsWith("audio_route info ") -> {
++                    val inputs = listOf("opus_default", "opus_speech", "opus_telephony")
++                        .map { event.field(it).toBooleanStrictOrNull() }
++                    voice = when {
++                        inputs.all { it == true } -> "已提供 Opus"
++                        inputs.all { it == false } -> "未提供 Opus"
++                        else -> "未确认"
++                    }
++                }
++                event.startsWith("audio_route main_buffered ") -> {
++                    val proposed = event.field("proposed").toBooleanStrictOrNull()
++                    val enabled = event.field("enabled").toBooleanStrictOrNull()
++                    buffer = when {
++                        proposed == true && enabled == true -> "已启用，仍需核对收包"
++                        proposed == true && enabled == false -> "手机提出，未启用"
++                        proposed == false && enabled == false -> "手机未提出"
++                        else -> "未确认"
++                    }
++                }
++                event.startsWith("audio_route bt_identity ") -> localId = when (event.field("source")) {
++                    "adapter" -> "系统蓝牙"
++                    "settings" -> "系统设置"
++                    "fallback" -> "备用标识"
++                    "placeholder" -> "系统占位值"
++                    else -> "未确认"
++                }
++                event.startsWith("music source=iphone ") && event.field("playing") == "true" -> phonePlayed = true
++                event.startsWith("music source=stream ") && event.field("playing") == "true" -> {
++                    // Both real-time and buffered renderers start on their first delivered media frame.
++                    started = true
++                    received = true
++                }
++                event.startsWith("audio setup ") && event.field("kind") == "media" &&
++                    event.field("type") in setOf("100", "102", "103") -> when (event.field("accepted")) {
++                    "true" -> accepted = true
++                    "false" -> declined = true
++                }
++                event.startsWith("music local_stats ") && event.field("kind") == "media" -> {
++                    val written = event.field("written") == "true"
++                    if (written || event.field("packets") == "true") received = true
++                    if (written && event.field("advancing") == "true") advancing = true
++                }
++                event.startsWith("music route_check ") -> when (event.field("output")) {
++                    "advancing" -> advancing = true
++                    "received" -> received = true
++                }
++                event.startsWith("music phone_playing=") && event.field("car_a2dp_sink") == "connected" ->
++                    linked = true
++                event.startsWith("music source=car_a2dp_signal ") && event.field("playing") == "true" ->
++                    signals += when (event.field("peer")) {
++                        "current" -> "当前 iPhone"
++                        "other" -> "其他设备"
++                        else -> "来源不明"
++                    }
++            }
++        }
++
++        fun section() = HeadUnitSection(RecentAudioCheck.TITLE, listOfNotNull(
++            "连接方式" to connection,
++            "iPhone 播放状态" to if (phonePlayed) "曾报告播放" else "未见播放记录",
++            "CarPlay 音乐通道" to when {
++                started -> "已启动"
++                accepted -> "已接受音乐请求"
++                declined -> "音乐请求未被接受"
++                else -> "未见建立记录"
++            },
++            "CarPlay 音乐数据" to when {
++                advancing -> "车机已收到音乐，播放进度有变化"
++                received -> "收到过音乐数据，未确认播放进度"
++                else -> "未确认收到音乐数据"
++            },
++            "原车蓝牙播放信号" to when {
++                signals.isNotEmpty() -> signals.joinToString("、")
++                linked -> "仅见连接，未确认播放"
++                else -> "未见播放信号"
++            },
++            "播放时系统音量" to playbackVolume,
++            voice?.let { "无线语音格式" to it },
++            buffer?.let { "缓冲音乐协商" to it },
++            localId?.let { "车机蓝牙标识来源" to it },
++            "下一步" to when {
++                advancing || received -> "停车后核对实际听感，记录无法确认扬声器是否出声。"
++                bluetoothSelected -> "停车后在原车蓝牙音乐界面确认连接并播放。"
++                !phonePlayed -> "停车后在 iPhone 播放音乐 15 秒，再查看报告。"
++                else -> "停车后检查 iPhone 声音输出，若有 CarPlay 可选中后再试。"
++            },
++        ))
++    }
++}
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/SettingsActivity.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/SettingsActivity.kt
+@@ -78,7 +78,7 @@
+         content.addView(card("连接教程", "查看 CarPlay / CarLife 连接步骤", theme) {
+             startActivity(Intent(this, TutorialActivity::class.java))
+         })
+-        content.addView(card("诊断与日志", "日志开关、保存与应用", theme) {
++        content.addView(card("诊断与日志", "车机配置检查、会话日志与导出", theme) {
+             startActivity(Intent(this, DiagnosticsActivity::class.java))
+         })
+         content.addView(card("许可与致谢", "DiPlay、第三方声明与源码", theme) {
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/WirelessSound.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/WirelessSound.kt
+@@ -17,12 +17,21 @@
+     val choice: WirelessSound?,
+     val isolate: Boolean,
+     val useCarBluetooth: Boolean = false,
++    private val voiceOpus: Boolean = false,
+ ) {
+     val preferCarPlay = choice == WirelessSound.ENHANCED && !useCarBluetooth
+     val focus = choice != null && choice != WirelessSound.BLUETOOTH
+     val holdFocus = choice == WirelessSound.STANDARD
++    // Run on the startup worker. A PCM-only microphone offer has suppressed ALL wireless
++    // audio on some iPhones. The bundled encoder can fill this gap even on Android 8.
++    fun prepareVoice(available: () -> Boolean = { com.shilapi.xcertplay.media.OpusEncoderSupport.isAvailable() }): AudioPlan =
++        if (preferCarPlay) copy(voiceOpus = runCatching(available).getOrDefault(false)) else this
++
+     fun applyTo(config: AirPlayConfig) = when (choice) {
+-        WirelessSound.ENHANCED -> config.copy(mainBufferedAudio = true, preferWirelessCarPlayMusic = preferCarPlay)
++        WirelessSound.ENHANCED -> config.copy(
++            mainBufferedAudio = true, preferWirelessCarPlayMusic = preferCarPlay,
++            microphoneOpus = if (preferCarPlay) config.microphone && voiceOpus else config.microphoneOpus,
++        )
+         WirelessSound.BLUETOOTH -> config.copy(disableAudioOutput = true, mainBufferedAudio = false)
+         else -> config
+     }
+@@ -32,7 +41,7 @@
+     AudioPlan(
+         choice = sound.takeIf { wireless },
+         // R41 field reports: the OEM service went away after disconnect and couldn't restore.
+-        // Keep the persisted value for compatibility, but never force a media disconnect in R42.
++        // Keep the persisted value for compatibility. Never force a media disconnect.
+         isolate = false,
+         useCarBluetooth = wireless && useCarBluetooth,
+     )
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/WirelessStartup.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/WirelessStartup.kt
+@@ -1,5 +1,7 @@
+ package com.carmore.app
+ 
++import android.Manifest
++import android.content.pm.PackageManager
+ import android.bluetooth.BluetoothManager
+ import android.content.Context
+ import android.net.wifi.WifiManager
+@@ -10,6 +12,22 @@
+ import com.shilapi.xcertplay.network.CarHotspotSavedCredentials
+ import com.shilapi.xcertplay.network.CarHotspotStatus
+ import com.shilapi.xcertplay.network.CarHotspotTethering
++
++/** Used by connection startup and the read-only hardware check. Never requests permissions. */
++internal fun Context.missingWirelessPermissions(settings: WirelessCarPlaySettings): List<String> = buildList {
++    if (Build.VERSION.SDK_INT >= 31) add(Manifest.permission.BLUETOOTH_CONNECT)
++    if (settings.useWifiDirect) {
++        if (Build.VERSION.SDK_INT >= 33 && applicationInfo.targetSdkVersion >= 33) {
++            add(Manifest.permission.NEARBY_WIFI_DEVICES)
++        } else {
++            add(Manifest.permission.ACCESS_COARSE_LOCATION)
++            add(Manifest.permission.ACCESS_FINE_LOCATION)
++        }
++    }
++    if (Build.VERSION.SDK_INT >= 37 && applicationInfo.targetSdkVersion >= 37) {
++        add(Manifest.permission.ACCESS_LOCAL_NETWORK)
++    }
++}.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+ 
+ /** Driver actions are terminal for an attempt. Repeating them blindly cannot fix a setting. */
+ internal enum class SetupIssue(val hint: String) {
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R43DiagnosticsUiTest.kt
+@@ -0,0 +1,201 @@
++package com.carmore.app
++
++import android.app.Activity
++import android.content.Intent
++import android.content.pm.ApplicationInfo
++import android.content.res.Configuration
++import android.graphics.Bitmap
++import android.graphics.Canvas
++import android.net.Uri
++import android.os.Looper
++import android.view.View
++import android.view.ViewGroup
++import android.widget.Switch
++import android.widget.TextView
++import java.io.ByteArrayOutputStream
++import java.io.File
++import java.io.IOException
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++import n8
++import org.junit.After
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.Robolectric
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.Shadows.shadowOf
++import org.robolectric.annotation.Config
++import org.robolectric.annotation.GraphicsMode
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [29], manifest = Config.NONE)
++@GraphicsMode(GraphicsMode.Mode.NATIVE)
++class R43DiagnosticsUiTest {
++    @After fun resetTheme() { n8.a = "light" }
++
++    private fun sample() = HeadUnitReport(1797123456000L, listOf(
++        HeadUnitSection("车机系统", listOf("系统版本" to "Android 8.1", "处理器" to "ARM 64 位",
++            "可用内存" to "1.2 GB", "存储空间" to "可用 8.4 GB")),
++        HeadUnitSection("屏幕与显示", listOf("屏幕分辨率" to "1024 × 600", "显示比例" to "100%",
++            "画质调节" to "自动", "视频解码" to "支持 H.264")),
++        HeadUnitSection("无线连接", listOf("连接方式" to "Wi-Fi 直连", "蓝牙" to "已开启",
++            "网络状态" to "等待连接", "车机热点" to "未开启")),
++        HeadUnitSection("音乐与通话", listOf("声音输出" to "CarPlay 增强", "麦克风" to "已授权",
++            "原车蓝牙播放" to "关闭", "音频设备" to "车机扬声器")),
++        HeadUnitSection("USB 连接", listOf("USB 数据口" to "支持", "已连接设备" to "0")),
++        HeadUnitSection("应用权限", listOf("定位" to "未授权", "录音" to "已授权")),
++        HeadUnitSection("其他配置", listOf("设备支持情况" to "系统未提供该信息，无法确认是否支持此功能。"))
++    ))
++
++    private fun views(v: View): List<View> = if (v is ViewGroup)
++        listOf(v) + (0 until v.childCount).flatMap { views(v.getChildAt(it)) } else listOf(v)
++    private fun DiagnosticsActivity.body() = findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
++    private fun DiagnosticsActivity.button(name: String) =
++        views(body()).filterIsInstance<TextView>().single { it.isShown && it.text.toString() == name }
++
++    private fun waitForWork(checks: HeadUnitCheckSession) {
++        val main = shadowOf(Looper.getMainLooper())
++        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
++        while (checks.busy && System.nanoTime() < deadline) {
++            main.idle()
++            Thread.sleep(2)
++        }
++        assertFalse(checks.busy)
++    }
++
++    @Test fun cancelOldCheckIgnoresLateCompletionAndKeepsLogSettings() {
++        val controller = Robolectric.buildActivity(DiagnosticsActivity::class.java).setup()
++        val a = controller.get()
++        try {
++            val before = CarPlayDiagnostics.enabled(a)
++            assertTrue(a.button("车机配置检查").isEnabled)
++            assertTrue(a.button("导出 CarPlay 诊断日志").isEnabled)
++            assertEquals(before, views(a.body()).filterIsInstance<Switch>().single().isChecked)
++            val entered = CountDownLatch(1)
++            val finished = CountDownLatch(1)
++            a.checks.start {
++                entered.countDown()
++                try { Thread.sleep(5000) } catch (_: InterruptedException) { finished.countDown() }
++                sample().copy(capturedAt = 1)
++            }
++            assertTrue(entered.await(3, TimeUnit.SECONDS))
++            a.checks.start { error("Double click") }
++            assertTrue(a.button("取消").performClick())
++            assertTrue(finished.await(3, TimeUnit.SECONDS))
++            assertFalse(a.checks.visible)
++            val expected = sample()
++            a.checks.start { expected }
++            waitForWork(a.checks)
++            assertSame(expected, a.checks.report)
++            a.checks.start { throw IOException() }
++            waitForWork(a.checks)
++            assertSame(expected, a.checks.report)
++            assertTrue(a.button("返回").performClick())
++            assertTrue(a.button("车机配置检查").isEnabled)
++            assertEquals(before, CarPlayDiagnostics.enabled(a))
++        } finally { controller.pause().stop().destroy() }
++    }
++
++    @Test fun previewSurvivesRotationAndOnlyTheReviewedTextIsWrittenAfterRetry() {
++        val controller = Robolectric.buildActivity(DiagnosticsActivity::class.java).setup()
++        val expected = sample()
++        try {
++            controller.get().checks.start { expected }
++            waitForWork(controller.get().checks)
++            controller.recreate()
++            val a = controller.get()
++            assertEquals(expected, a.checks.report)
++            val shadow = shadowOf(a)
++            fun choose(): Intent {
++                assertTrue(a.button("导出配置").performClick())
++                assertFalse(a.button("重新检查").isEnabled)
++                assertFalse(a.button("导出配置").isEnabled)
++                return requireNotNull(shadow.nextStartedActivityForResult).intent.also {
++                    assertEquals(Intent.ACTION_CREATE_DOCUMENT, it.action)
++                    assertEquals("text/plain", it.type)
++                    assertEquals("CarMore-Check-${expected.capturedAt}.txt", it.getStringExtra(Intent.EXTRA_TITLE))
++                }
++            }
++            val cancel = choose()
++            shadow.receiveResult(cancel, Activity.RESULT_CANCELED, null)
++            assertEquals(expected, a.checks.report)
++            val uri = Uri.parse("content://test/check")
++            val resolver = shadowOf(a.contentResolver)
++            resolver.registerOutputStream(uri, object : java.io.OutputStream() {
++                override fun write(b: Int) { throw IOException() }
++            })
++            val failed = choose()
++            shadow.receiveResult(failed, Activity.RESULT_OK, Intent().setData(uri))
++            waitForWork(a.checks)
++            assertTrue(a.checks.message.contains("失败"))
++            val bytes = ByteArrayOutputStream()
++            resolver.registerOutputStream(uri, bytes)
++            val retry = choose()
++            shadow.receiveResult(retry, Activity.RESULT_OK, Intent().setData(uri))
++            waitForWork(a.checks)
++            assertArrayEquals(expected.toText().toByteArray(), bytes.toByteArray())
++            a.onBackPressed()
++            assertFalse(a.checks.visible || a.isFinishing)
++        } finally { controller.pause().stop().destroy() }
++    }
++
++    @Test @Config(qualifiers = "zh-rCN-w1024dp-h600dp-land-mdpi")
++    fun car() = screen("car", 1024, 1f)
++    @Test @Config(qualifiers = "zh-rCN-w1024dp-h600dp-land-mdpi")
++    fun large() = screen("large", 1024, 1.5f)
++    @Test @Config(qualifiers = "zh-rCN-w360dp-h600dp-night-xhdpi")
++    fun compact() = screen("compact", 360, 1.45f, true)
++    @Test @Config(qualifiers = "ar-rEG-ldrtl-w360dp-h600dp-xhdpi")
++    fun rtl() = screen("rtl", 360, 1.3f)
++
++    private fun screen(name: String, widthDp: Int, scale: Float, dark: Boolean = false) {
++        n8.a = if (dark) "dark" else "light"
++        val controller = Robolectric.buildActivity(DiagnosticsActivity::class.java)
++        val a = controller.get()
++        val info = a.applicationInfo
++        val flags = info.flags
++        info.flags = flags or ApplicationInfo.FLAG_SUPPORTS_RTL
++        val res = a.resources
++        val original = Configuration(res.configuration)
++        res.updateConfiguration(Configuration(original).apply { fontScale = scale }, res.displayMetrics)
++        controller.setup()
++        try {
++            val root = a.body()
++            val w = (widthDp * res.displayMetrics.density).toInt()
++            val h = (600 * res.displayMetrics.density).toInt()
++            fun capture(prefix: String) {
++                root.layoutDirection = res.configuration.layoutDirection
++                root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
++                root.layout(0, 0, w, h)
++                val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
++                try {
++                    root.draw(Canvas(bitmap))
++                    val file = File("build/reports/r43/$prefix-$name.png")
++                    file.parentFile!!.mkdirs()
++                    file.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
++                } finally { bitmap.recycle() }
++                for (label in views(root).filterIsInstance<TextView>().filter { it.isShown && it.text.isNotEmpty() }) {
++                    val layout = requireNotNull(label.layout)
++                    assertTrue(label.text.toString(), label.lineCount > 0 && layout.height <= label.height)
++                    for (line in 0 until layout.lineCount) assertEquals(0, layout.getEllipsisCount(line))
++                }
++            }
++            capture("menu")
++            assertTrue(a.button("车机配置检查").performClick())
++            waitForWork(a.checks)
++            val expected = requireNotNull(a.checks.report)
++            assertTrue(expected.sections.isNotEmpty())
++            capture("check")
++            val report = views(root).filterIsInstance<HeadUnitReportView>().single()
++            assertTrue(report.canScrollVertically(1))
++            assertTrue(a.button("重新检查").isEnabled && a.button("导出配置").isEnabled)
++            for (section in expected.sections) assertTrue(a.button(section.title).isShown)
++        } finally {
++            controller.pause().stop().destroy()
++            info.flags = flags
++            res.updateConfiguration(original, res.displayMetrics)
++        }
++    }
++}
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R43HeadUnitCheckTest.kt
+@@ -0,0 +1,73 @@
++package com.carmore.app
++
++import android.content.Context
++import android.media.AudioManager
++import com.shilapi.xcertplay.network.CarHotspotSavedCredentials
++import com.shilapi.xcertplay.orchestration.ManualHotspotSecurity
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.RuntimeEnvironment
++import org.robolectric.annotation.Config
++import java.io.File
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [27], manifest = Config.NONE)
++class R43HeadUnitCheckTest {
++    @Test fun checkOnlyExportsPreviewFieldsAndLeavesCarSettingsAlone() {
++        val app = RuntimeEnvironment.getApplication() as Context
++        val audio = requireNotNull(app.getSystemService(AudioManager::class.java))
++        val settings = WirelessCarPlaySettings(enabled = true, useWifiDirect = true,
++            manualHotspot = CarHotspotSavedCredentials("HiddenNetwork", "secretabc123", ManualHotspotSecurity.WPA2),
++            preferredPhone = "22:11:33:44:55:66", isolateBluetoothMedia = true)
++        settings.save(app)
++        CarPlayDiagnostics.setEnabled(app, false)
++        val log = File(app.filesDir, "carplay-session.log")
++        log.writeText("private old log words")
++        val before = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
++        val snapshot = HeadUnitCheck.scan(app)
++        assertTrue(snapshot.sections.size >= 7)
++        assertTrue(snapshot.sections.all { it.rows.isNotEmpty() })
++        val text = snapshot.toText()
++        assertTrue(text.contains("API 27"))
++        assertTrue(text.contains("Wi-Fi 直连"))
++        assertTrue(text.contains("车机热点状态"))
++        assertTrue(text.contains("已选方式所需权限"))
++        assertTrue(text.contains("媒体音量"))
++        assertTrue(text.contains("Opus"))
++        assertTrue(text.contains("USB"))
++        for (item in listOf("HiddenNetwork", "secretabc123", "22:11", "private old log words",
++            "preferred_phone", "passphrase", app.filesDir.toString())) assertFalse(item, text.contains(item))
++        assertFalse(CarPlayDiagnostics.enabled(app))
++        assertEquals(settings, WirelessCarPlaySettings.read(app))
++        assertEquals("private old log words", log.readText())
++        assertEquals(before, audio.getStreamVolume(AudioManager.STREAM_MUSIC))
++        settings.copy(useWifiDirect = false).save(app)
++        assertEquals(text, snapshot.toText())
++        assertTrue(HeadUnitCheck.scan(app).toText().contains("车机热点"))
++    }
++
++    @Test fun noDeviceIdentifiersOrExceptionsInBuildFields() {
++        assertEquals("B9560", HeadUnitCheck.modelField("B9560"))
++        for (raw in listOf("AA:BB:CC:DD:EE:FF", "abc\nprivate", "12345678901234567",
++            "vin-LDNB242A91A000001", "10.1.1.2", "a".repeat(90), "")) {
++            assertEquals("未显示", HeadUnitCheck.modelField(raw))
++        }
++    }
++
++    @Test fun eachFailureIsLocalAndNeverTellsAUserToIncreaseSystemGain() {
++        assertEquals("无法读取", HeadUnitCheck.read { throw SecurityException("private detail") })
++        assertEquals("无法读取", HeadUnitCheck.read { null })
++        assertEquals("0 / 15 格", HeadUnitCheck.volumeLabel(0,15))
++        assertEquals("无法读取", HeadUnitCheck.volumeLabel(-1,15))
++        assertEquals("无法读取", HeadUnitCheck.volumeLabel(17,15))
++        assertEquals("无法读取", HeadUnitCheck.volumeLabel(1,0))
++    }
++
++    @Test @Config(sdk=[33]) fun newerApiNeedsNoPermissionDialogOrWirelessConfiguration() {
++        val report = HeadUnitCheck.scan(RuntimeEnvironment.getApplication())
++        assertTrue(report.toText().contains("API 33"))
++        assertTrue(report.toText().contains("5 GHz"))
++    }
++}
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R43MusicDiagnosticsTest.kt
+@@ -0,0 +1,97 @@
++package com.carmore.app
++
++import android.bluetooth.BluetoothDevice
++import android.bluetooth.BluetoothManager
++import android.content.Context
++import android.content.ContextWrapper
++import android.content.Intent
++import android.media.AudioManager
++import java.io.File
++import java.util.concurrent.ExecutorService
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicInteger
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.RuntimeEnvironment
++import org.robolectric.annotation.Config
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [27], manifest = Config.NONE)
++class R43MusicDiagnosticsTest {
++    private val app = RuntimeEnvironment.getApplication()
++    private val log = File(app.filesDir, "carplay-session.log")
++
++    private fun events(): List<String> {
++        val writer = CarPlayDiagnostics.javaClass.getDeclaredField("writer")
++            .apply { isAccessible = true }.get(CarPlayDiagnostics) as ExecutorService
++        writer.submit {}.get(5, TimeUnit.SECONDS)
++        return if (log.exists()) log.readLines() else emptyList()
++    }
++
++    @Test fun onlyAnIdentifiedDeviceCanBeReportedAsTheCurrentPhone() {
++        val adapter = app.getSystemService(BluetoothManager::class.java)!!.adapter
++        val phone = adapter.getRemoteDevice("02:00:00:00:00:01")
++        val other = adapter.getRemoteDevice("02:00:00:00:00:02")
++        val intent = Intent("android.bluetooth.a2dp-sink.profile.action.PLAYING_STATE_CHANGED")
++        fun peer() = EngineKeepAliveService.broadcastPeer(intent) { if (it == phone) "current" else "other" }
++        assertEquals("unknown", peer())
++        intent.putExtra(BluetoothDevice.EXTRA_DEVICE, other)
++        assertEquals("other", peer())
++        intent.putExtra(BluetoothDevice.EXTRA_DEVICE, phone)
++        assertEquals("current", peer())
++        assertEquals("unknown", EngineKeepAliveService.broadcastPeer(intent) { throw SecurityException() })
++    }
++
++    @Test fun samplesAndroidMediaVolumeOnPhoneChangesAndBluetoothStartOnly() {
++        CarPlayDiagnostics.setEnabled(app, true)
++        val audio = app.getSystemService(AudioManager::class.java)!!
++        val stream = AudioManager.STREAM_MUSIC
++        fun snapshot() = "android_music_volume=${audio.getStreamVolume(stream)} " +
++            "android_music_max=${audio.getStreamMaxVolume(stream)} android_muted=${audio.isStreamMute(stream)} " +
++            "android_fixed=${audio.isVolumeFixed} android_mode=${audio.mode}"
++        val before = snapshot()
++        val start = events().size
++        CarPlayDiagnostics.sampleBluetoothSignal(app, true, "current")
++        CarPlayDiagnostics.sampleMusicLink(app, true)
++        CarPlayDiagnostics.sampleMusicLink(app, false)
++        CarPlayDiagnostics.sampleBluetoothSignal(app, false, "other")
++        val lines = events().drop(start)
++        assertEquals(4, lines.size)
++        CarPlayDiagnostics.sampleStreamVolume(app)
++        assertTrue(events().last().endsWith("music stream_volume $before"))
++        assertTrue(lines[0].endsWith("music source=car_a2dp_signal playing=true peer=current $before"))
++        assertTrue(lines[1].contains("music phone_playing=true car_a2dp_sink="))
++        assertTrue(lines[2].contains("music phone_playing=false car_a2dp_sink="))
++        assertTrue(lines[1].endsWith(before) && lines[2].endsWith(before))
++        assertTrue(lines[3].endsWith("music source=car_a2dp_signal playing=false peer=other"))
++        assertEquals(before, snapshot())
++    }
++
++    @Test fun disabledSamplingSkipsServicesAndUnavailableAudioStaysUnknown() {
++        val calls = AtomicInteger()
++        val denied = object : ContextWrapper(app) {
++            override fun getApplicationContext(): Context = this
++            override fun getSystemService(name: String): Any? {
++                calls.incrementAndGet()
++                throw SecurityException("private")
++            }
++        }
++        CarPlayDiagnostics.setEnabled(app, false)
++        val start = events().size
++        CarPlayDiagnostics.sampleBluetoothSignal(denied, true, "current")
++        CarPlayDiagnostics.sampleMusicLink(denied, true)
++        assertEquals(start, events().size)
++        assertEquals(0, calls.get())
++
++        CarPlayDiagnostics.setEnabled(app, true)
++        CarPlayDiagnostics.sampleBluetoothSignal(denied, true, "private")
++        val line = events().drop(start).single()
++        assertTrue(line.contains("peer=unknown android_music_volume=unknown android_music_max=unknown"))
++        assertTrue(line.endsWith("android_muted=unknown android_fixed=unknown android_mode=unknown"))
++        assertFalse(line.contains("private"))
++    }
++}
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R43RecentAudioCheckTest.kt
+@@ -0,0 +1,121 @@
++package com.carmore.app
++
++import java.io.File
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.RuntimeEnvironment
++import org.robolectric.annotation.Config
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [27], manifest = Config.NONE)
++class R43RecentAudioCheckTest {
++    private val wireless = "attempt transport=WIRELESS retry=0"
++    private val route = "audio route=ENHANCED isolate=false car_bluetooth=false prefer_carplay=true build=114 mic_opus=true"
++    private val stream = "music source=stream playing=true"
++    private val signal = "music source=car_a2dp_signal playing=true peer="
++
++    private fun checkRows(vararg events: String): Map<String, String> {
++        val input = events.asSequence().mapIndexed { index, event -> "1000 elapsed=$index $event" }
++        val report = RecentAudioCheck.summarize(input, 114)
++        assertTrue(report.rows.size <= 10)
++        assertFalse(report.toString().contains("private"))
++        return report.rows.toMap()
++    }
++
++    @Test fun onlyKnownOfferFieldsAreSummarizedAndNeverCountAsPlayback() {
++        val fields = checkRows(wireless, route, "audio_route bt_identity source=fallback",
++            "audio_route info opus_default=true opus_speech=true opus_telephony=true media_102=true media_103=true",
++            "audio_route main_buffered proposed=true enabled=false private=test")
++        assertEquals("已提供 Opus", fields["无线语音格式"])
++        assertEquals("手机提出，未启用", fields["缓冲音乐协商"])
++        assertEquals("备用标识", fields["车机蓝牙标识来源"])
++        assertEquals("未确认收到音乐数据", fields["CarPlay 音乐数据"])
++        val unknown = checkRows(wireless, route, "audio_route bt_identity source=private",
++            "audio_route info opus_default=private", "audio_route main_buffered proposed=private")
++        assertFalse(unknown.values.any { "已提供" in it || "已启用" in it })
++    }
++
++    @Test fun volumeAtPlaybackStaysSeparateFromTheCurrentSystemSetting() {
++        val sample = "android_music_volume=5 android_music_max=15 android_muted=false"
++        val phone = "music phone_playing=true car_a2dp_sink=connected "
++        assertEquals("5 / 15 格", checkRows(wireless, route, phone + sample)["播放时系统音量"])
++        assertEquals("未记录", checkRows(wireless, route, phone + sample, wireless, route,
++            signal + "other " + sample, phone + sample.replace("=5 ", "=private "))["播放时系统音量"])
++        assertEquals("5 / 15 格 · 已静音", checkRows("attempt transport=WIRED retry=0",
++            "audio route=USB build=114 mic_opus=false", stream, "music stream_volume " +
++            sample.replace("false", "true"))["播放时系统音量"])
++    }
++
++    @Test fun neverFallsBackToAnOlderVersionAttemptOrRotatedFragment() {
++        assertEquals("暂无本版记录", checkRows(route, stream)["状态"])
++        for (last in listOf(
++            "audio route=ENHANCED isolate=false", route.replace("114", "113"),
++            route.substringBefore(" mic_opus="), route.replace("ENHANCED", "USB"),
++            "connection stopped state=failed",
++        )) {
++            assertEquals("暂无本版记录", checkRows(wireless, route, stream, wireless, last)["状态"])
++        }
++        for (boundary in listOf("attempt transport=WIRED retry=0", "held_wireless_retry attempt=1",
++            "held_wired_retry attempt=1", "begin transport=WIRELESS apple_present=false")) {
++            assertEquals("暂无本版记录", checkRows(wireless, route, stream, boundary)["状态"])
++        }
++    }
++
++    @Test fun aRetryStartsEmptyAndBluetoothConnectionOrGuidanceNeverCountsAsMusic() {
++        val rows = checkRows(wireless, route, stream, signal + "current",
++            "attempt transport=WIRELESS retry=1", "wireless_setup mode=direct result=ready", route,
++            "music source=iphone playing=true", "music phone_playing=true car_a2dp_sink=connected",
++            "audio setup type=100 kind=other accepted=true", "audio setup type=101 kind=default accepted=true",
++            "music local_stats kind=default packets=true written=true advancing=true",
++            "music source=car_a2dp_signal playing=false peer=current")
++        assertEquals("无线（Wi-Fi 直连）", rows["连接方式"])
++        assertEquals("曾报告播放", rows["iPhone 播放状态"])
++        assertEquals("仅见连接，未确认播放", rows["原车蓝牙播放信号"])
++        assertEquals("未见建立记录", rows["CarPlay 音乐通道"])
++        assertEquals("未确认收到音乐数据", rows["CarPlay 音乐数据"])
++        assertTrue(rows.containsKey("下一步"))
++    }
++
++    @Test fun usbFirstFrameProvesDeliveryButDoesNotInheritWirelessProgress() {
++        val rows = checkRows(wireless, route, "music route_check output=advancing", signal + "other",
++            "attempt transport=WIRED retry=0", "audio route=USB build=114 mic_opus=false",
++            "audio setup type=100 kind=media codec=LPCM accepted=true", stream,
++            "disconnect manual transport=WIRED", signal + "current")
++        assertEquals("USB 有线", rows["连接方式"])
++        assertEquals("已启动", rows["CarPlay 音乐通道"])
++        assertEquals("收到过音乐数据，未确认播放进度", rows["CarPlay 音乐数据"])
++        assertEquals("未见播放信号", rows["原车蓝牙播放信号"])
++    }
++
++    @Test fun reportsSeparateBluetoothAndCarPlayEvidenceWithoutCopyingLogText() {
++        val rows = checkRows(wireless, "wireless_setup mode=hotspot ssid=private", route,
++            "audio setup type=103 kind=media accepted=true", stream,
++            "music local_stats kind=media packets=true written=true advancing=true",
++            signal + "current", signal + "other", signal + "unknown", signal + "private",
++            "music source=iphone playing=false title=private")
++        assertEquals("无线（车机热点）", rows["连接方式"])
++        assertEquals("车机已收到音乐，播放进度有变化", rows["CarPlay 音乐数据"])
++        assertEquals("当前 iPhone、其他设备、来源不明", rows["原车蓝牙播放信号"])
++    }
++
++    @Test fun anAcceptedRequestAloneDoesNotProveDelivery() {
++        val rows = checkRows(wireless, route, "audio setup type=102 kind=media codec=AAC_LC accepted=true")
++        assertEquals("已接受音乐请求", rows["CarPlay 音乐通道"])
++        assertEquals("未确认收到音乐数据", rows["CarPlay 音乐数据"])
++    }
++
++    @Test fun optOutAndMissingCurrentFileNeverExposeThePreviousLog() {
++        val app = RuntimeEnvironment.getApplication()
++        val sample = "1000 elapsed=10 $wireless\n1001 elapsed=11 $route\n1002 elapsed=12 $stream\n"
++        File(app.filesDir, "carplay-session.previous.log").writeText(sample)
++        CarPlayDiagnostics.setEnabled(app, true)
++        assertEquals("暂无本版记录", RecentAudioCheck.read(app).rows.toMap()["状态"])
++        File(app.filesDir, "carplay-session.log").writeText(sample)
++        CarPlayDiagnostics.setEnabled(app, false)
++        assertEquals("诊断日志已关闭", RecentAudioCheck.read(app).rows.toMap()["状态"])
++    }
++}
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R43WirelessNegotiationTest.kt
+@@ -0,0 +1,55 @@
++package com.carmore.app
++
++import com.shilapi.xcertplay.airplay.AirPlayConfig
++import com.shilapi.xcertplay.airplay.AirPlayDisplayConfig
++import com.shilapi.xcertplay.airplay.AirPlayInfoPlist
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [27], manifest = Config.NONE)
++class R43WirelessNegotiationTest {
++    private val base = AirPlayConfig("test", "test", "", "1", AirPlayDisplayConfig(1024, 600),
++        microphone = true, microphoneOpus = false)
++
++    @Test fun onlyThePreferredWirelessPathProbesOpus() {
++        for (wireless in listOf(false,true)) for (sound in WirelessSound.entries)
++            for (bluetooth in listOf(false,true)) for (direct in listOf(false,true)) {
++                val plan = WirelessCarPlaySettings(enabled = true, useWifiDirect = direct, sound = sound,
++                    useCarBluetooth = bluetooth, isolateBluetoothMedia = true).audioPlan(wireless)
++                var count = 0
++                val withOpus = plan.prepareVoice { count++; true }
++                val expected = wireless && sound == WirelessSound.ENHANCED && !bluetooth
++                assertEquals(if (expected) 1 else 0, count)
++                assertEquals(expected, withOpus.applyTo(base).microphoneOpus)
++                assertFalse(withOpus.isolate)
++                if (!expected) assertEquals(plan.applyTo(base), withOpus.applyTo(base))
++            }
++    }
++
++    @Test fun api27SoftwareEncoderChangesOnlyTheWirelessInputOffers() {
++        val plan = WirelessCarPlaySettings(enabled = true).audioPlan(true)
++        val config = plan.prepareVoice().applyTo(base)
++        assertTrue(config.microphoneOpus)
++        assertEquals(plan.applyTo(base), config.copy(microphoneOpus = false))
++        fun rows(c: AirPlayConfig) = (AirPlayInfoPlist.build(c)["audioFormats"] as List<*>).filterIsInstance<Map<*, *>>()
++        val old = rows(plan.applyTo(base))
++        val current = rows(config)
++        assertEquals(old.size, current.size)
++        assertEquals(listOf("default", "telephony", "speechRecognition"), current.filter {
++            (((it["audioInputFormats"] as? Number)?.toInt() ?: 0) and 0x70000000) == 0x70000000
++        }.map { it["audioType"] })
++        for ((a,b) in old.zip(current)) assertEquals(a.filterKeys { it != "audioInputFormats" },
++            b.filterKeys { it != "audioInputFormats" })
++    }
++
++    @Test fun failedProbeDoesNotAbortProjectionOrStartBluetooth() {
++        val plan = WirelessCarPlaySettings(enabled = true).audioPlan(true)
++        assertEquals(plan, plan.prepareVoice { throw IllegalStateException("no encoder") })
++        assertEquals(plan, plan.prepareVoice { false })
++        assertFalse(plan.prepareVoice { true }.applyTo(base.copy(microphone = false)).microphoneOpus)
++    }
++}
+--- a/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/airplay/AirPlaySession.kt
++++ b/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/airplay/AirPlaySession.kt
+@@ -106,6 +106,8 @@
+     internal var deviceBtMac = ""
+     internal val activeStreams = linkedSetOf<Int>()
+     private var reportedBufferedDecline = false
++    private var reportedAudioOffer = false
++    private var reportedBufferedNegotiation = false
+     private val reportedAudioSetups = mutableSetOf<Int>()
+     private val audioRouteLock = Any()
+     private var lastAudioEntity: String? = null
+@@ -654,6 +656,7 @@
+             }
+             path.endsWith("/info") -> {
+                 val info = AirPlayInfoPlist.build(config)
++                reportAudioOffer(info)
+                 if (request.body.isNotEmpty()) {
+                     val requestInfo = try {
+                         BplistCodec.decode(request.body).toString()
+@@ -769,7 +772,9 @@
+         if (dict["keepAliveLowPower"] == true || dict["keepAliveLowPower"] == 1L) {
+             response["keepAlivePort"] = openKeepAlive()
+         }
+-        val features = setupEnabledFeatures(config, dict["features"] as? List<*>)
++        val proposed = dict["features"] as? List<*>
++        val features = setupEnabledFeatures(config, proposed)
++        reportBufferedNegotiation(proposed, features)
+         val videoPlaybackEnabled = VideoInCar.FEATURE in features
+         val videoDelivery = videoPlaybackAvailability.setFeatureEnabled(videoPlaybackEnabled)
+         debugLog("airplay video playback negotiated=$videoPlaybackEnabled availability=$videoDelivery")
+@@ -844,6 +849,27 @@
+ 
+     private fun audioRouteEvent(event: String) {
+         runCatching { listener.onAudioRouteDiagnostic(this, event) }
++    }
++
++    private fun reportAudioOffer(info: Map<String, Any?>) {
++        if (!config.preferWirelessCarPlayMusic || reportedAudioOffer) return
++        reportedAudioOffer = true
++        val formats = (info["audioFormats"] as? List<*>).orEmpty().filterIsInstance<Map<*, *>>()
++        fun mask(type: Int, label: String, key: String): Int {
++            val entry = formats.firstOrNull { it["type"] == type && it["audioType"] == label }
++            return (entry?.get(key) as? Number)?.toInt() ?: 0
++        }
++        fun opus(label: String) = (mask(100, label, "audioInputFormats") and 0x70000000) != 0
++        fun media(type: Int) = mask(type, "media", "audioOutputFormats") != 0
++        audioRouteEvent("info opus_default=${opus("default")} opus_speech=${opus("speechRecognition")} " +
++            "opus_telephony=${opus("telephony")} media_102=${media(102)} media_103=${media(103)}")
++    }
++
++    private fun reportBufferedNegotiation(proposed: List<*>?, enabled: List<String>) {
++        if (!config.preferWirelessCarPlayMusic || reportedBufferedNegotiation) return
++        reportedBufferedNegotiation = true
++        audioRouteEvent("main_buffered proposed=${MAIN_BUFFERED_FEATURE in proposed.orEmpty()} " +
++            "enabled=${MAIN_BUFFERED_FEATURE in enabled}")
+     }
+ 
+     private fun refreshMainAudioBusy() = synchronized(audioRouteLock) {
+--- a/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayController.kt
++++ b/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayController.kt
+@@ -338,6 +338,7 @@
+ 
+     @Volatile private var hotspot: WirelessHotspotManager? = null
+     @Volatile private var wirelessMediaPeer: BluetoothDevice? = null
++    @Volatile private var accessoryAddressOrigin = "unknown"
+     @Volatile private var wifiScanPause: WifiScanPause? = null
+     @Volatile private var bonjour: CarPlayBonjour? = null
+     private val wirelessResourceLock = Any()
+@@ -584,6 +585,15 @@
+     }
+ 
+     fun isClosed(): Boolean = closed
++
++    /** Read-only attribution of a system playback broadcast. Never authorizes a player command. */
++    fun isMusicBroadcastFromCurrentPhone(device: BluetoothDevice): Boolean? {
++        if (config.transport != CarPlayTransport.WIRELESS) return null
++        val session = activeAirPlaySession() ?: return null
++        val peer = wirelessMediaPeer ?: return null
++        val samePhone = peer == device
++        return samePhone.takeIf { activeAirPlaySession() === session && wirelessMediaPeer === peer }
++    }
+ 
+     /** A local Bluetooth play command must never reach another paired phone. */
+     fun matchesMusicPhone(session: AirPlaySession, connected: List<BluetoothDevice>): Boolean {
+@@ -1539,11 +1549,12 @@
+             if (!adapter.isEnabled) throw IOException(BluetoothRadioCheck.RADIO_OFF)
+             if (!bluetoothRecoveryComplete) throw IOException("Bluetooth recovery did not complete before the handshake")
+             val device = selectWirelessBluetoothDevice(adapter)
++            val (hostBluetoothMac, source) = accessoryBluetoothMac(adapter)
+             synchronized(wirelessResourceLock) {
+                 if (isStaleWirelessRun(generation)) return
+                 wirelessMediaPeer = device
+-            }
+-            val hostBluetoothMac = accessoryBluetoothMac(adapter)
++                accessoryAddressOrigin = source
++            }
+             debugLog(
+                 "wireless selected Bluetooth target name=${device.name ?: "unknown"} " +
+                     "address=${device.address} localBt=$hostBluetoothMac",
+@@ -1928,6 +1939,9 @@
+                 // Keep wirelessActiveReported false until maybeCompleteWirelessHandoff() closes
+                 // the Bluetooth bootstrap after the tunneled iAP2 channel is ready.
+                 sessionListener.onSessionActive(session)
++                if (nativeMusicPreferred) runCatching {
++                    sessionListener.onAudioRouteDiagnostic(session, "bt_identity source=$accessoryAddressOrigin")
++                }
+             }
+ 
+             override fun onSessionEnded(session: AirPlaySession) {
+@@ -3123,7 +3137,7 @@
+     }
+ 
+     @Suppress("DEPRECATION")
+-    private fun accessoryBluetoothMac(adapter: BluetoothAdapter): String {
++    private fun accessoryBluetoothMac(adapter: BluetoothAdapter): Pair<String, String> {
+         val address = try {
+             adapter.address
+         } catch (_: SecurityException) {
+@@ -3134,12 +3148,15 @@
+         } catch (_: SecurityException) {
+             null
+         }
+-        return listOfNotNull(address, settingsAddress)
+-            .firstOrNull {
+-                BLUETOOTH_ADDRESS.matches(it) &&
+-                    !it.equals(ADAPTER_ADDRESS_PLACEHOLDER, ignoreCase = true)
+-            }
+-            ?: airPlayConfig.btMac
++        // Preserve the handshake's existing selection. Only the source label reaches diagnostics.
++        for ((candidate, source) in listOf(address to "adapter", settingsAddress to "settings")) {
++            if (candidate != null && BLUETOOTH_ADDRESS.matches(candidate) &&
++                !candidate.equals(ADAPTER_ADDRESS_PLACEHOLDER, ignoreCase = true)) {
++                val suspect = candidate == "00:00:00:00:00:00" || candidate.equals("ff:ff:ff:ff:ff:ff", true)
++                return candidate to if (suspect) "placeholder" else source
++            }
++        }
++        return airPlayConfig.btMac to "fallback"
+     }
+ 
+     private fun flipWirelessAddressFamily(generation: Int) = synchronized(wirelessResourceLock) {
+--- /dev/null
++++ b/DiPlay-engine/shared/src/test/java/com/shilapi/xcertplay/airplay/R43AudioOfferTest.kt
+@@ -0,0 +1,65 @@
++package com.shilapi.xcertplay.airplay
++
++import java.net.Socket
++import org.junit.Assert.assertEquals
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [29], manifest = Config.NONE)
++class R43AudioOfferTest {
++    private val events = mutableListOf<String>()
++    private val config = AirPlayConfig("test", "02:00:00:00:00:02", "02:00:00:00:00:01", "1.0",
++        main = AirPlayDisplayConfig(800, 480), microphone = true, mainBufferedAudio = true,
++        preferWirelessCarPlayMusic = true)
++
++    private fun session(settings: AirPlayConfig) = AirPlaySession(
++        Socket(), settings, AirPlayIdentity.generate(), PairingStore(), null,
++        object : AirPlaySessionListener {
++            override fun onAudioRouteDiagnostic(session: AirPlaySession, event: String) {
++                events += event
++                error("observer unavailable")
++            }
++        }, object : AirPlayMediaHandler {},
++    )
++
++    private fun inspect(settings: AirPlayConfig, proposed: List<String>) = session(settings).use { session ->
++        val getInfo = session.javaClass.getDeclaredMethod("handle", RtspMessage.Request::class.java)
++            .apply { isAccessible = true }
++        // Exercise the SETUP decision without opening the timing and event sockets.
++        val negotiation = session.javaClass.getDeclaredMethod("reportBufferedNegotiation", List::class.java,
++            List::class.java).apply { isAccessible = true }
++        repeat(2) {
++            val request = RtspMessage.Request("GET", "/info", "RTSP/1.0", emptyMap(), ByteArray(0))
++            val response = getInfo.invoke(session, request) as RtspMessage.Response
++            assertEquals(200, response.status ?: 200)
++            negotiation.invoke(session, proposed, setupEnabledFeatures(settings, proposed))
++        }
++    }
++
++    @Test fun reportsActualInputMasksAndNegotiationOnceWithoutPeerText() {
++        inspect(config.copy(callAtCallRate = true), listOf("private", "mainBuffered"))
++        assertEquals(listOf(
++            "info opus_default=true opus_speech=true opus_telephony=false media_102=true media_103=true",
++            "main_buffered proposed=true enabled=true",
++        ), events)
++    }
++
++    @Test fun bufferedOfferAndPhoneProposalAreIndependent() {
++        inspect(config.copy(microphoneOpus = false, mainBufferedAudio = false), listOf("mainBuffered"))
++        inspect(config.copy(microphone = false), listOf("private"))
++        assertEquals(listOf(
++            "info opus_default=false opus_speech=false opus_telephony=false media_102=true media_103=false",
++            "main_buffered proposed=true enabled=false",
++            "info opus_default=false opus_speech=false opus_telephony=false media_102=true media_103=true",
++            "main_buffered proposed=false enabled=false",
++        ), events)
++    }
++
++    @Test fun noAdditionalReportsWithoutOptIn() {
++        inspect(config.copy(preferWirelessCarPlayMusic = false), listOf("mainBuffered"))
++        assertEquals(emptyList<String>(), events)
++    }
++}
+--- a/DiPlay-engine/shared/src/test/java/com/shilapi/xcertplay/orchestration/CarPlayControllerFirstFrameTest.kt
++++ b/DiPlay-engine/shared/src/test/java/com/shilapi/xcertplay/orchestration/CarPlayControllerFirstFrameTest.kt
+@@ -47,12 +47,15 @@
+         try {
+             controller.javaClass.getDeclaredField("activeSession").apply { isAccessible = true }.set(controller, active)
+             controller.javaClass.getDeclaredField("wirelessMediaPeer").apply { isAccessible = true }.set(controller, phone)
++            assertEquals(true, controller.isMusicBroadcastFromCurrentPhone(phone))
++            assertEquals(false, controller.isMusicBroadcastFromCurrentPhone(different))
+             assertTrue(controller.matchesMusicPhone(active, listOf(phone)))
+             assertFalse(controller.matchesMusicPhone(other, listOf(phone)))
+             assertFalse(controller.matchesMusicPhone(active, listOf(different)))
+             assertFalse(controller.matchesMusicPhone(active, listOf(phone, different)))
+             assertFalse(controller.matchesMusicPhone(active, emptyList()))
+             active.close()
++            assertNull(controller.isMusicBroadcastFromCurrentPhone(phone))
+             assertFalse(controller.matchesMusicPhone(active, listOf(phone)))
+         } finally {
+             active.close()
+--- a/src/scripts/patch_p57rc.py
++++ b/src/scripts/patch_p57rc.py
+@@ -73,10 +73,10 @@
+         '    <usb-device vendor-id="1452" />\n</resources>\n', encoding="utf-8",
+     )
+     config = resources / "apktool.yml"
+-    edit(config, lambda text: replace(text, "versionCode: 101", "versionCode: 113"))
+-    edit(config, lambda text: replace(text, "versionName: v1.1", "versionName: v1.1-R42"))
+-    root.set(ANDROID + "versionCode", "113")
+-    root.set(ANDROID + "versionName", "v1.1-R42")
++    edit(config, lambda text: replace(text, "versionCode: 101", "versionCode: 114"))
++    edit(config, lambda text: replace(text, "versionName: v1.1", "versionName: v1.1-R43"))
++    root.set(ANDROID + "versionCode", "114")
++    root.set(ANDROID + "versionName", "v1.1-R43")
+     tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+ 
+ 
+@@ -169,7 +169,7 @@
+         usb_filter, _ = parse_axml(archive.read(USB_RESOURCE))
+     manifest_attrs = attrs(manifest)
+     if (manifest_attrs["package"], manifest_attrs["versionCode"], manifest_attrs["versionName"]) != (
+-        "com.unifiedconnect.app", "113", "v1.1-R42",
++        "com.unifiedconnect.app", "114", "v1.1-R43",
+     ):
+         raise ValueError("patched APK has unexpected package or version fields")
+     permission = manifest_attrs["package"] + ".USB_PERMISSION_RESULT"
+--- a/src/scripts/update_r32_engine.py
++++ b/src/scripts/update_r32_engine.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Prepare an unsigned 113 test build only from the pinned signed 103 and matching engines."""
++"""Prepare an unsigned 114 test build only from the pinned signed 103 and matching engines."""
+ import argparse
+ import hashlib
+ import struct
+@@ -15,8 +15,8 @@
+ R32 = "780f596b05bf07e955315716aaeb4cfcbedfd4fced229ab650272110d2acaded"
+ R18 = "f2a67a4ef1298302c6a080773b66739b10291be2d949b7698c987af0a5f1a535"
+ MANIFEST = "AndroidManifest.xml"
+-VERSION_CODE = 113
+-VERSION_NAME = "v1.1-R42"
++VERSION_CODE = 114
++VERSION_NAME = "v1.1-R43"
+ 
+ 
+ def version_only(data):
+@@ -49,7 +49,7 @@
+                     updated["name"] = (offset, "v1.1-R32".encode("utf-16-le"), VERSION_NAME.encode("utf-16-le"))
+             break
+         pos += length
+-    # R32 -> R42 changes both decimal digits. Verify exact version-byte
++    # R32 -> R43 changes both decimal digits. Verify exact version-byte
+     # positions and their values rather than assuming two changed bytes.
+     if set(updated) != {"name", "code"}:
+         raise ValueError("missing original manifest version")
+@@ -85,7 +85,7 @@
+         root, _ = parse_axml(engine.read(MANIFEST))
+         attrs = {k: v for _, k, v, _ in root["attrs"]}
+         if (attrs["versionName"], attrs["versionCode"]) != (VERSION_NAME, str(VERSION_CODE)):
+-            raise ValueError("expected R42 release engine")
++            raise ValueError("expected R43 release engine")
+     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+         raw, aligned = Path(temp) / "raw.apk", Path(temp) / "aligned.apk"
+         with ZipFile(base) as original, ZipFile(raw, "w") as target:
+@@ -108,7 +108,7 @@
+                 if result.read(name) != (replace[name] if name in replace else original.read(name)):
+                     raise ValueError("mismatch: " + name)
+         aligned.rename(output)
+-        print("Verified", len(names) - 2, "unchanged entries. Unsigned R42 requires local R18 signing.")
++        print("Verified", len(names) - 2, "unchanged entries. Unsigned R43 requires local R18 signing.")
+ 
+ 
+ if __name__ == "__main__":

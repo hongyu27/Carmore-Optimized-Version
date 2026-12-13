@@ -1,14 +1,19 @@
-# 下载 CarMore 109
+# 下载 CarMore 114
 
-[109 发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R38) · [图文教程](../INSTALL.md) · [已知问题](../KNOWN_ISSUES.md) · [开发交接](../项目交接单.md)
+[114 发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R43) · [图文教程](../INSTALL.md) · [问题与解决办法](../KNOWN_ISSUES.md) · [开发交接](../项目交接单.md)
 
 | 文件 | 用途 |
 | --- | --- |
-| [CarMore-v1.1-R38-Release.apk](R38/CarMore-v1.1-R38-Release.apk) | 车主只需下载这一项。请在停车时安装和测试。 |
-| [CarMore-engine-source-R38.zip](R38/CarMore-engine-source-R38.zip) | 完整的 109 引擎工程、合包脚本及测试，不含原车机外壳与 CarLife 的完整源码。 |
-| [SHA256SUMS.txt](R38/SHA256SUMS.txt) | 进入 R38 目录运行 `sha256sum -c SHA256SUMS.txt`，或在 Windows 用 `Get-FileHash` 比对对应文件。 |
+| [CarMore-v1.1-R43-Release.apk](R43/CarMore-v1.1-R43-Release.apk) | 车主只需下载这一项。请在停车时安装和测试。 |
+| [CarMore-engine-source-R43.zip](R43/CarMore-engine-source-R43.zip) | 完整的 114 引擎工程、合包脚本及测试，不含原车机外壳与 CarLife 的完整源码。 |
+| [CarMore-114-CarPlay.pdf](R43/CarMore-114-CarPlay.pdf) | 三页离线指南，介绍无线听歌、配置检查与音量对比。 |
+| [SHA256SUMS.txt](R43/SHA256SUMS.txt) | 进入 R43 目录运行 `sha256sum -c SHA256SUMS.txt`，或在 Windows 用 `Get-FileHash` 比对对应文件。 |
 
 GitHub 自动生成的 Source code 附件是仓库快照。只取引擎时选上面的 engine-source 包，需要合包时保留 103 的安装包和参考源码。查看每一版的改动可直接读[代码补丁](../src/README.md)。
+
+## 109 历史版本
+
+[发布说明](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R38) · [安装包](R38/CarMore-v1.1-R38-Release.apk) · [源码](R38/CarMore-engine-source-R38.zip) · [校验表](R38/SHA256SUMS.txt)
 
 ## 106 历史版本
 

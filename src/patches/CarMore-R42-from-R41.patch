@@ -1,0 +1,1895 @@
+--- a/DiPlay-engine/enginehost/build.gradle.kts
++++ b/DiPlay-engine/enginehost/build.gradle.kts
+@@ -12,8 +12,8 @@
+         applicationId = "com.carmore.engine"
+         minSdk = 24
+         targetSdk = 28
+-        versionCode = 112
+-        versionName = "v1.1-R41"
++        versionCode = 113
++        versionName = "v1.1-R42"
+     }
+ 
+     buildTypes {
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/BluetoothMusic.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/BluetoothMusic.kt
+@@ -34,7 +34,7 @@
+     private val beforePlay: () -> Unit,
+     private val complete: (Result) -> Unit,
+ ) {
+-    enum class Result { SENT, NO_SERVICE, NO_RECEIVER, WRONG_PHONE, FAILED, TIMEOUT, CANCELLED }
++    enum class Result { SENT, NO_SERVICE, NO_RECEIVER, NOT_CONNECTED, WRONG_PHONE, FAILED, TIMEOUT, CANCELLED }
+ 
+     private val main = Handler(Looper.getMainLooper())
+     private val request = BluetoothPlayRequest()
+@@ -72,7 +72,7 @@
+                 }
+                 receiver = proxy
+                 if (!current()) return@post cancel()
+-                if (!isPhone()) return@post finish(Result.WRONG_PHONE)
++                phoneError()?.let { return@post finish(it) }
+                 try {
+                     browser = MediaBrowser(app, player, connection, null)
+                     browser?.connect()
+@@ -86,9 +86,14 @@
+         }
+     }
+ 
+-    private fun isPhone() = runCatching {
+-        receiver?.connectedDevices?.let(matching) == true
+-    }.getOrDefault(false)
++    private fun phoneError(): Result? = runCatching {
++        val devices = receiver?.connectedDevices ?: return@runCatching Result.NO_RECEIVER
++        when {
++            devices.isEmpty() -> Result.NOT_CONNECTED
++            !matching(devices) -> Result.WRONG_PHONE
++            else -> null
++        }
++    }.getOrDefault(Result.NO_RECEIVER)
+ 
+     private val connection = object : MediaBrowser.ConnectionCallback() {
+         override fun onConnectionFailed() = finish(Result.NO_SERVICE)
+@@ -100,7 +105,7 @@
+                 if (media.packageName == player.packageName) media.transportControls else null
+             }.getOrNull() ?: return finish(Result.NO_SERVICE)
+             // The phone or session can change while binding the media service.
+-            if (!isPhone()) return finish(Result.WRONG_PHONE)
++            phoneError()?.let { return finish(it) }
+             if (!current()) return cancel()
+             try {
+                 beforePlay()
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/CarPlayDiagnostics.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/CarPlayDiagnostics.kt
+@@ -56,6 +56,12 @@
+ 
+     fun bluetoothReceiverConnected(app: Context) =
+         bluetoothReceiverState(app) == android.bluetooth.BluetoothProfile.STATE_CONNECTED
++
++    // A system-wide disconnected state rules out any connected receiver. Permission
++    // errors, a transition or another phone do not establish the current phone's route.
++    fun checkReceiverDisconnected(app: Context, result: (Boolean) -> Unit) {
++        writer.execute { result(bluetoothReceiverState(app) == android.bluetooth.BluetoothProfile.STATE_DISCONNECTED) }
++    }
+ 
+     // The car's A2DP receiver can be linked even when it is silent or linked to a different phone.
+     // Query the system off the playback thread. Never query or persist a device name or address.
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineHostActivity.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineHostActivity.kt
+@@ -360,6 +360,7 @@
+                 }
+                 val message = when (result) {
+                     BluetoothMusic.Result.CANCELLED -> null
++                    BluetoothMusic.Result.NOT_CONNECTED -> "蓝牙音乐尚未连接。请在原车蓝牙设置里连接这台 iPhone。"
+                     BluetoothMusic.Result.WRONG_PHONE -> "未能确认只连着这台 iPhone。请切到原车「蓝牙音乐」播放。"
+                     else -> "无法直接控制车机蓝牙。请先在原车「蓝牙音乐」里播放，再回 CarPlay。"
+                 }
+@@ -377,19 +378,18 @@
+                 val visible = isCurrent(id) && state == State.CONNECTED && hasWindowFocus() && !isFinishing
+                 if (visible) {
+                     android.widget.Toast.makeText(this,
+-                        "未确认车机收到音乐。停车后请检查 iPhone 声音输出，选择 CarPlay。",
++                        "未确认车机收到音乐。停车后请检查 iPhone 声音输出，有 CarPlay 时选择它。",
+                         android.widget.Toast.LENGTH_LONG).show()
+                 }
+                 visible
+             }
+-            return
+         }
+         playback.onRepeatedShortPause = {
+             mainHandler.post {
+                 if (isCurrent(id) && state == State.CONNECTED && hasWindowFocus() && !isFinishing &&
+                     CarPlayDiagnostics.bluetoothReceiverConnected(applicationContext)) {
+                     val hint = if (musicTrigger == null)
+-                        "音乐连续暂停。停车后可在「设置 → 无线 CarPlay」开启「用原车蓝牙播放」。"
++                        "音乐连续暂停。停车后请检查 iPhone 声音输出，优先选择 CarPlay。"
+                     else "音乐连续暂停。请在原车「蓝牙音乐」里按播放，再回 CarPlay。"
+                     android.widget.Toast.makeText(this, hint, android.widget.Toast.LENGTH_LONG).show()
+                 }
+@@ -399,6 +399,7 @@
+ 
+     override fun onPause() {
+         resumedForMusic = false
++        controller?.musicProjectionVisible = false
+         stopListeningForMusic()
+         super.onPause()
+     }
+@@ -427,6 +428,7 @@
+         super.onResume()
+         resumedForMusic = true
+         if (manualDisconnect || backgroundHold || isFinishing) return
++        controller?.musicProjectionVisible = true
+         fullscreen.restore()
+         applyWirelessSetting()
+         listenForMusic()
+@@ -793,7 +795,7 @@
+         holdAudioFocus = audio.holdFocus
+         val trigger = if (audio.useCarBluetooth) CarMusicTrigger() else null
+         musicTrigger = trigger
+-        CarPlayDiagnostics.event(app, "audio route=${audio.choice?.name ?: "USB"} isolate=${audio.isolate} car_bluetooth=${audio.useCarBluetooth}")
++        CarPlayDiagnostics.event(app, "audio route=${audio.choice?.name ?: "USB"} isolate=${audio.isolate} car_bluetooth=${audio.useCarBluetooth} prefer_carplay=${audio.preferCarPlay}")
+         val runtimeConfig = CarPlayRuntimeConfig(
+             mfiTarget = target,
+             identification = Iap2IdentificationConfig(
+@@ -846,7 +848,7 @@
+             audioFocusEnabled = audio.focus,
+             onAudioDiagnostic = { message ->
+                 playback.audio(message)
+-                if (audio.isolate) playback.microphone(message)
++                if (wireless) playback.microphone(message)
+                 runOnUiThread { if (isCurrent(id)) appendLog("audio: $message") }
+             },
+             onMediaAudioChanged = { playing ->
+@@ -895,30 +897,27 @@
+             fail("引擎启动失败：${error.javaClass.simpleName}")
+             return
+         }
+-        if (audio.isolate) {
+-            // Recheck this phone after two 5-second renderer windows. The OEM may have reconnected.
++        if (wireless && !audio.useCarBluetooth && audio.choice != WirelessSound.BLUETOOTH) {
++            // Observe the actual music renderer without opening or disconnecting Bluetooth.
+             val handler = mainHandler
+             playback.isolation = IsolatedMusicCheck(
+                 { check ->
+                     handler.postDelayed({
+-                        carPlay.sampleIsolatedMedia { disconnected ->
++                        CarPlayDiagnostics.checkReceiverDisconnected(app) { disconnected ->
+                             handler.post { check(disconnected) }
+                         }
+                     }, 12_000L)
+                 },
+                 { event -> CarPlayDiagnostics.event(app, event) },
+             )
+-            carPlay.mediaIsolationListener = { stage ->
+-                CarPlayDiagnostics.event(app, "media_isolation stage=$stage")
+-            }
+         }
+         if (wireless) observeMusic(playback, id)
++        carPlay.musicProjectionVisible = resumedForMusic
+         carPlay.playbackListener = { playing ->
+             val now = SystemClock.elapsedRealtime()
+             trigger?.update(true, playing, now)
+             playback.changed(true, playing, now)
+             if (wireless) CarPlayDiagnostics.sampleMusicLink(app, playing)
+-            if (audio.isolate) carPlay.sampleIsolatedMedia()
+         }
+         carPlay.playbackResetListener = {
+             trigger?.reset()
+@@ -1554,6 +1553,7 @@
+         heldMusicTrigger = null
+         heldMusic?.let { observeMusic(it, id) }
+         heldMusic = null
++        held.musicProjectionVisible = resumedForMusic
+         held.attachUi(listener) { status -> reportStatus(id, status) }
+         // Recheck after the listener swap. The background listener may have seen the last event.
+         val live = held.activeAirPlaySession()
+@@ -1586,6 +1586,7 @@
+     private fun holdSessionAndFinish() {
+         if (manualDisconnect || backgroundHold || state != State.CONNECTED || controller == null) return
+         backgroundHold = true
++        controller?.musicProjectionVisible = false
+         stopListeningForMusic()
+         heldMusicTrigger = musicTrigger
+         musicTrigger = null
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/PhoneAudioPanel.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/PhoneAudioPanel.kt
+@@ -30,7 +30,6 @@
+     pair: () -> Unit,
+     selectSound: () -> Unit,
+     toggleMusic: () -> Unit,
+-    toggleIsolation: () -> Unit,
+ ) {
+     private fun dp(value: Int) = (value * context.resources.displayMetrics.density).roundToInt()
+     private fun tint(alpha: Int) = (theme.accent and 0xffffff) or (alpha shl 24)
+@@ -47,7 +46,7 @@
+     private val pairing = Row("系统蓝牙配对", false, pair, highlight = false)
+     private val sound = Row("声音输出", false, selectSound)
+     private val music = Row("用原车蓝牙播放", true, toggleMusic)
+-    private val isolation = Row("隔离车机蓝牙媒体", true, toggleIsolation)
++    private val isolation = Row("隔离车机蓝牙媒体", true, {})
+ 
+     init {
+         addCard("iPhone 与车机蓝牙", Icon.PHONE, listOf(phone, launch, pairing))
+@@ -62,17 +61,14 @@
+             else -> "首选手机连上蓝牙后进入 CarPlay"
+         }, settings.launchOnBluetooth && settings.preferredPhone != null && settings.enabled, settings.enabled)
+         pairing.display("前往车机系统添加或管理手机")
+-        sound.display(when (settings.sound) {
+-            WirelessSound.BLUETOOTH -> "仅蓝牙（试用）"
++        sound.display(when {
++            settings.audioPlan(true).preferCarPlay -> "CarPlay 增强 · 优先用 CarPlay"
++            settings.sound == WirelessSound.BLUETOOTH -> "仅蓝牙（试用）"
+             else -> settings.sound.title
+         })
+-        music.display("iPhone 选原车蓝牙，点播放才接手。下次连接生效。", settings.useCarBluetooth)
+-        val blocked = settings.useCarBluetooth || settings.sound == WirelessSound.BLUETOOTH
+-        isolation.display(when {
+-            settings.useCarBluetooth -> "使用原车蓝牙播放时暂停隔离"
+-            blocked -> "仅蓝牙模式需要保留蓝牙音乐"
+-            else -> "下次连接生效。Wi-Fi 接手投屏后，才尝试暂停蓝牙音乐连接。"
+-        }, !blocked && settings.isolateBluetoothMedia, !blocked)
++        music.display(if (settings.useCarBluetooth) "iPhone 选原车蓝牙，再点播放。下次连接生效。"
++            else "可单独开启原车蓝牙播放。下次连接生效。", settings.useCarBluetooth)
++        isolation.display("已暂停，避免蓝牙断开后手机外放。", checked = false, enabled = false)
+     }
+ 
+     private fun addCard(title: String, icon: Icon, rows: List<Row>) {
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/SoundChoiceAdapter.kt
+@@ -0,0 +1,104 @@
++package com.carmore.app
++
++import android.content.Context
++import android.content.res.ColorStateList
++import android.graphics.Typeface
++import android.graphics.drawable.ColorDrawable
++import android.graphics.drawable.RippleDrawable
++import android.view.Gravity
++import android.view.View
++import android.view.ViewGroup
++import android.view.ViewGroup.LayoutParams.MATCH_PARENT
++import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
++import android.view.accessibility.AccessibilityNodeInfo
++import android.widget.AbsListView
++import android.widget.BaseAdapter
++import android.widget.Checkable
++import android.widget.LinearLayout
++import android.widget.RadioButton
++import android.widget.TextView
++import kotlin.math.roundToInt
++
++/** OEM CheckedTextView can place the checkmark at the end of the first line.
++ * Give the indicator its own column and let the list handle selection for the whole row. */
++internal class SoundChoiceAdapter(
++    private val theme: WirelessSettingsActivity.Palette,
++    private val carBluetooth: Boolean,
++) : BaseAdapter() {
++    override fun getCount() = WirelessSound.entries.size
++    override fun getItem(index: Int) = WirelessSound.entries[index]
++    override fun getItemId(index: Int) = index.toLong()
++    override fun getView(index: Int, reused: View?, parent: ViewGroup): View =
++        (reused as? Choice ?: Choice(parent.context, theme)).apply { bind(getItem(index), carBluetooth) }
++
++    private class Choice(context: Context, private val colors: WirelessSettingsActivity.Palette) :
++        LinearLayout(context), Checkable {
++        private fun dp(n: Int) = (n * resources.displayMetrics.density).roundToInt()
++        private fun shade(alpha: Int) = colors.accent and 0xffffff or (alpha shl 24)
++        private val title = TextView(context).apply {
++            textSize = 17f
++            setTypeface(typeface, Typeface.BOLD)
++        }
++        private val detail = TextView(context).apply {
++            textSize = 14f
++            setTextColor(colors.secondary)
++            setPadding(0, dp(3), 0, 0)
++        }
++        private val dot = RadioButton(context).apply {
++            isClickable = false
++            isFocusable = false
++            isFocusableInTouchMode = false
++            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
++            setPadding(0, 0, 0, 0)
++            background = null
++            buttonTintList = ColorStateList(
++                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
++                intArrayOf(colors.accent, colors.secondary),
++            )
++        }
++        private val fill = ColorDrawable()
++
++        init {
++            layoutParams = AbsListView.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
++            orientation = HORIZONTAL
++            gravity = Gravity.CENTER_VERTICAL
++            isBaselineAligned = false
++            minimumHeight = dp(74)
++            setPaddingRelative(dp(24), dp(10), dp(20), dp(10))
++            background = RippleDrawable(ColorStateList.valueOf(shade(32)), fill, null)
++            addView(LinearLayout(context).apply {
++                orientation = VERTICAL
++                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
++                setPaddingRelative(0, 0, dp(12), 0)
++                addView(title, MATCH_PARENT, WRAP_CONTENT)
++                addView(detail, MATCH_PARENT, WRAP_CONTENT)
++            }, LayoutParams(0, WRAP_CONTENT, 1f))
++            addView(dot, dp(32), dp(40))
++        }
++
++        fun bind(mode: WirelessSound, carBluetooth: Boolean) {
++            title.text = if (mode == WirelessSound.BLUETOOTH) "仅蓝牙（试用）" else mode.title
++            detail.text = when (mode) {
++                WirelessSound.ENHANCED -> if (carBluetooth) "已选原车蓝牙，关闭后优先用 CarPlay" else "优先用 CarPlay 播放音乐，支持缓冲"
++                WirelessSound.STANDARD -> "连接时为音乐预留播放权"
++                WirelessSound.BLUETOOTH -> "关闭 CarPlay 声音，可能影响导航和通话"
++            }
++            contentDescription = "${title.text}，${detail.text}"
++            setChecked(false)
++        }
++
++        override fun isChecked() = dot.isChecked
++        override fun setChecked(checked: Boolean) {
++            dot.isChecked = checked
++            title.setTextColor(if (checked) colors.accent else colors.text)
++            fill.color = if (checked) shade(22) else 0
++        }
++        override fun toggle() = setChecked(!isChecked)
++        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
++            super.onInitializeAccessibilityNodeInfo(info)
++            info.className = RadioButton::class.java.name
++            info.isCheckable = true
++            info.isChecked = isChecked
++        }
++    }
++}
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/TutorialActivity.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/TutorialActivity.kt
+@@ -54,15 +54,15 @@
+             "2. 保持无线网络和蓝牙开启，从「苹果手机」连接。车机不支持直连时可换用车机热点。",
+         )))
+         content.addView(space(12))
+-        content.addView(section("无线 CarPlay · 播放后马上暂停", theme, listOf(
+-            "1. 停车后，在「设置 → 无线 CarPlay」打开「用原车蓝牙播放」，重新连接。iPhone 的声音输出选择原车蓝牙名。",
+-            "2. 等投屏画面出现再点播放。如仍然暂停，请先在原车「蓝牙音乐」里播放，再回 CarPlay。",
++        content.addView(section("无线 CarPlay · 用 CarPlay 听歌", theme, listOf(
++            "1. 停车后进入「设置 → 无线 CarPlay」。默认选「CarPlay 增强」，关闭「用原车蓝牙播放」时优先用 CarPlay。",
++            "2. 改过设置后，选「彻底断开」再重连。等投屏画面出现后再点播放。",
++            "3. 如果音乐仍走蓝牙或手机外放，打开 iPhone 控制中心，查看声音输出。有「CarPlay」时可手动选择。",
+         )))
+         content.addView(space(12))
+-        content.addView(section("无线 CarPlay · 想用 CarPlay 听歌", theme, listOf(
+-            "1. 在「设置 → 无线 CarPlay」关闭「用原车蓝牙播放」，声音输出选「CarPlay 增强」或「CarPlay 标准」。",
+-            "2. 如果音乐总走原车蓝牙，可试「隔离车机蓝牙媒体」。选「彻底断开」再重连。Wi-Fi 接手投屏后，才尝试暂停这台 iPhone 的蓝牙音乐连接。",
+-            "3. 在 iPhone 控制中心查看声音输出，有「CarPlay」时可手动选择。想恢复原设置，关闭隔离再重连。",
++        content.addView(section("无线 CarPlay · 播放后马上暂停", theme, listOf(
++            "1. 停车后可在「设置 → 无线 CarPlay」单独打开「用原车蓝牙播放」，不用改「声音输出」。选「彻底断开」再重连。",
++            "2. 在 iPhone 上把声音输出选为原车蓝牙，等投屏画面出现后再点播放。如仍然暂停，先在原车「蓝牙音乐」里播放，再回 CarPlay。",
+         )))
+         content.addView(space(12))
+         content.addView(section("CarLife（安卓手机）", theme, listOf(
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/WirelessSettingsActivity.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/WirelessSettingsActivity.kt
+@@ -145,7 +145,6 @@
+             pair = { openSettings(Settings.ACTION_BLUETOOTH_SETTINGS) },
+             selectSound = ::chooseSound,
+             toggleMusic = { applySelection(selection.copy(useCarBluetooth = !selection.useCarBluetooth)) },
+-            toggleIsolation = ::toggleIsolation,
+         )
+         content.addView(phoneAudio.view)
+         content.addView(action { confirmPairingReset() }.apply {
+@@ -409,29 +408,8 @@
+ 
+     private fun chooseSound() {
+         val modes = WirelessSound.entries
+-        val labels = modes.map {
+-            when (it) {
+-                WirelessSound.ENHANCED -> "CarPlay 增强\n支持音乐缓冲，播放时再接管声音"
+-                WirelessSound.STANDARD -> "CarPlay 标准\n连接时先为音乐保留播放权"
+-                WirelessSound.BLUETOOTH -> "仅蓝牙（试用）\n关闭 CarPlay 声音输出，导航和通话也可能受影响"
+-            }
+-        }
+         val dialog = AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
+-        val choices = object : ArrayAdapter<String>(dialog.context, android.R.layout.select_dialog_singlechoice, labels) {
+-            override fun getView(position: Int, convert: View?, parent: ViewGroup): View {
+-                val row = super.getView(position, convert, parent) as TextView
+-                val choice = labels[position]
+-                val split = choice.indexOf('\n')
+-                row.setSingleLine(false)
+-                row.textSize = 16f
+-                row.setPaddingRelative(row.paddingStart, dp(10), row.paddingEnd, dp(10))
+-                row.text = android.text.SpannableString(choice).apply {
+-                    setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, split, 0)
+-                    setSpan(android.text.style.RelativeSizeSpan(0.82f), split + 1, length, 0)
+-                }
+-                return row
+-            }
+-        }
++        val choices = SoundChoiceAdapter(theme, selection.useCarBluetooth)
+         dialog.setTitle("声音输出 · 下次连接生效")
+             .setSingleChoiceItems(choices, selection.sound.ordinal) { shown, index ->
+                 if (modes[index] == selection.sound || applySelection(selection.copy(sound = modes[index])))
+@@ -439,22 +417,6 @@
+             }
+             .setNegativeButton("取消", null)
+             .show()
+-    }
+-
+-    private fun toggleIsolation() {
+-        if (selection.useCarBluetooth || selection.sound == WirelessSound.BLUETOOTH) return
+-        val next = selection.copy(isolateBluetoothMedia = !selection.isolateBluetoothMedia)
+-        if (!next.isolateBluetoothMedia) applySelection(next) else
+-            AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
+-                .setTitle("隔离车机蓝牙媒体")
+-                .setMessage(
+-                    "下次连接生效。Wi-Fi 接手投屏后，才尝试暂停这台 iPhone 的蓝牙音乐连接。" +
+-                        "保留蓝牙配对，不主动断开通话。\n\n" +
+-                        "选「彻底断开」后会尝试恢复蓝牙音乐连接。想取消隔离，关闭这个开关再重连。"
+-                )
+-                .setPositiveButton("启用") { _, _ -> applySelection(next) }
+-                .setNegativeButton("取消", null)
+-                .show()
+     }
+ 
+     private fun confirmBluetoothLaunch(phone: String) {
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/WirelessSound.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/WirelessSound.kt
+@@ -18,10 +18,11 @@
+     val isolate: Boolean,
+     val useCarBluetooth: Boolean = false,
+ ) {
++    val preferCarPlay = choice == WirelessSound.ENHANCED && !useCarBluetooth
+     val focus = choice != null && choice != WirelessSound.BLUETOOTH
+     val holdFocus = choice == WirelessSound.STANDARD
+     fun applyTo(config: AirPlayConfig) = when (choice) {
+-        WirelessSound.ENHANCED -> config.copy(mainBufferedAudio = true)
++        WirelessSound.ENHANCED -> config.copy(mainBufferedAudio = true, preferWirelessCarPlayMusic = preferCarPlay)
+         WirelessSound.BLUETOOTH -> config.copy(disableAudioOutput = true, mainBufferedAudio = false)
+         else -> config
+     }
+@@ -30,7 +31,9 @@
+ internal fun WirelessCarPlaySettings.audioPlan(wireless: Boolean) =
+     AudioPlan(
+         choice = sound.takeIf { wireless },
+-        isolate = wireless && sound != WirelessSound.BLUETOOTH && isolateBluetoothMedia && !useCarBluetooth,
++        // R41 field reports: the OEM service went away after disconnect and couldn't restore.
++        // Keep the persisted value for compatibility, but never force a media disconnect in R42.
++        isolate = false,
+         useCarBluetooth = wireless && useCarBluetooth,
+     )
+ 
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R33BluetoothTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R33BluetoothTest.kt
+@@ -71,9 +71,10 @@
+         assertEquals(EngineHostActivity::class.java.name, launches.nextStartedActivity?.component?.className)
+     }
+ 
+-    @Test fun restoringIsolatedMediaCannotRestartCarPlay() {
++    @Test fun oldIsolationFlagAllowsOneNormalLaunchFromMediaConnection() {
+         WirelessCarPlaySettings.read(home).copy(isolateBluetoothMedia = true).save(home)
+         send("android.bluetooth.a2dp-sink.profile.action.CONNECTION_STATE_CHANGED")
++        assertEquals(EngineHostActivity::class.java.name, launches.nextStartedActivity?.component?.className)
+         send(android.bluetooth.BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+         assertNull(launches.nextStartedActivity)
+     }
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R34CarPlayTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R34CarPlayTest.kt
+@@ -194,7 +194,8 @@
+         assertFalse(hotspot.canResumeWith(hotspot.copy(manualHotspot = creds.copy(ssid = "other"))))
+         assertFalse(direct.canResumeWith(direct.copy(enabled = false)))
+         assertFalse(direct.canResumeWith(direct.copy(preferredPhone = "00:11:22:33:44:55")))
+-        assertFalse(direct.canResumeWith(direct.copy(isolateBluetoothMedia = true)))
++        assertTrue(direct.canResumeWith(direct.copy(isolateBluetoothMedia = true)))
++        assertTrue(hotspot.copy(isolateBluetoothMedia = true).canResumeWith(hotspot))
+         assertFalse(direct.canResumeWith(direct.copy(sound = WirelessSound.STANDARD)))
+         val bt = direct.copy(sound = WirelessSound.BLUETOOTH)
+         assertFalse(direct.canResumeWith(bt))
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R35AudioTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R35AudioTest.kt
+@@ -22,14 +22,17 @@
+ 
+     @Test fun olderSettingsOfferBothWirelessMusicPathsWithoutChangingUsbOrTheIsolationChoice() {
+         val saved = WirelessCarPlaySettings.decode("""{"enabled":true,"isolate_media":true}""")
++        assertTrue(saved.isolateBluetoothMedia)
+         for (direct in listOf(false, true)) {
+             val plan = saved.copy(useWifiDirect = direct).audioPlan(true)
+-            val info = AirPlayInfoPlist.build(plan.applyTo(base))
++            val config = plan.applyTo(base)
++            assertTrue(config.preferWirelessCarPlayMusic)
++            val info = AirPlayInfoPlist.build(config)
+             assertTrue(info.containsKey("mainBufferedInfo"))
+             val formats = (info["audioFormats"] as List<*>).filterIsInstance<Map<*, *>>()
+             val music = formats.filter { it["audioType"] == "media" }.map { it["type"] }
+             assertEquals(listOf(100, 102, 103), music)
+-            assertTrue(plan.isolate)
++            assertFalse(plan.isolate)
+             assertTrue(plan.focus)
+             assertFalse(plan.holdFocus)
+         }
+@@ -41,12 +44,24 @@
+         assertFalse(WirelessCarPlaySettings().audioPlan(true).isolate)
+     }
+ 
++    @Test fun onlyEnhancedWirelessWithoutCarBluetoothPrefersCarPlayMusic() {
++        for (sound in WirelessSound.entries) for (bluetooth in listOf(false, true)) {
++            val settings = WirelessCarPlaySettings(enabled = true, sound = sound,
++                useCarBluetooth = bluetooth, isolateBluetoothMedia = true)
++            val wireless = settings.audioPlan(true)
++            assertFalse(wireless.isolate)
++            assertEquals(sound == WirelessSound.ENHANCED && !bluetooth,
++                wireless.applyTo(base).preferWirelessCarPlayMusic)
++            assertEquals(base, settings.audioPlan(false).applyTo(base))
++        }
++    }
++
+     private fun labels(view: View): Sequence<TextView> = sequence {
+         if (view is TextView) yield(view)
+         if (view is ViewGroup) for (i in 0 until view.childCount) yieldAll(labels(view.getChildAt(i)))
+     }
+ 
+-    @Test fun bluetoothSelectionNeverCompetesForAudioAndSwitchingBackRestoresPreference() {
++    @Test fun bluetoothSelectionNeverCompetesForAudioAndSwitchingBackKeepsIsolationDormant() {
+         val app = RuntimeEnvironment.getApplication()
+         val initial = WirelessCarPlaySettings(enabled = true, useWifiDirect = true, isolateBluetoothMedia = true)
+         initial.save(app)
+@@ -70,8 +85,11 @@
+             assertFalse(info.containsKey("audioFormats") || info.containsKey("mainBufferedInfo"))
+             assertTrue(info.containsKey("displays"))
+             choose(WirelessSound.STANDARD)
+-            val standard = WirelessCarPlaySettings.read(app).audioPlan(true)
+-            assertTrue(standard.focus && standard.isolate && standard.holdFocus && isolation.isEnabled)
++            val restored = WirelessCarPlaySettings.read(app)
++            assertEquals(initial.copy(sound = WirelessSound.STANDARD), restored)
++            val standard = restored.audioPlan(true)
++            assertTrue(standard.focus && standard.holdFocus)
++            assertFalse(standard.isolate || isolation.isEnabled)
+             assertEquals(base, standard.applyTo(base))
+         } finally { controller.pause().stop().destroy() }
+     }
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R39BluetoothMusicTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R39BluetoothMusicTest.kt
+@@ -130,6 +130,14 @@
+         assertFalse(shadowOf(bluetooth).hasActiveProfileProxy(11))
+     }
+ 
++    @Test fun missingReceiverIsNotReportedAsTheWrongPhone() {
++        bind()
++        devices.clear()
++        callback!!.onConnected()
++        assertEquals(listOf(BluetoothMusic.Result.NOT_CONNECTED), results)
++        assertEquals(listOf("connect", "disconnect"), actions)
++    }
++
+     @Test fun anotherPhoneConnectingDuringBindBlocksPlayback() {
+         bind()
+         devices.add(bluetooth.getRemoteDevice("02:00:00:00:00:02"))
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R40MusicMenuTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R40MusicMenuTest.kt
+@@ -5,7 +5,6 @@
+ import android.graphics.Bitmap
+ import android.graphics.Canvas
+ import android.graphics.Rect
+-import android.os.Looper
+ import android.view.View
+ import android.view.ViewGroup
+ import android.widget.LinearLayout
+@@ -18,10 +17,8 @@
+ import org.robolectric.Robolectric
+ import org.robolectric.RobolectricTestRunner
+ import org.robolectric.RuntimeEnvironment
+-import org.robolectric.Shadows.shadowOf
+ import org.robolectric.annotation.Config
+ import org.robolectric.annotation.GraphicsMode
+-import org.robolectric.shadows.ShadowAlertDialog
+ 
+ @RunWith(RobolectricTestRunner::class)
+ @Config(sdk = [29], manifest = Config.NONE)
+@@ -132,7 +129,8 @@
+                 .single { it !is Switch && it.text.toString() == "隔离车机蓝牙媒体" }
+             val isolate = views(group).filterIsInstance<Switch>()
+                 .single { it.contentDescription?.toString() == isolation.text.toString() }
+-            assertTrue(isolation.isEnabled)
++            assertTrue(isolation.isShown && isolate.isShown)
++            assertFalse(isolation.isEnabled || isolate.isEnabled)
+             assertTrue(control.isShown && control.isEnabled && control.isClickable)
+             assertFalse(control.isChecked)
+             assertFalse(isolate.isChecked)
+@@ -153,30 +151,17 @@
+                 val height = if (scale == 1f) 600 else group.height + 2 * parent.paddingTop
+                 capture(group, width, height, "$folder/$name")
+             }
+-            capturePanel("r41")
+-            isolate.performClick()
+-            val main = shadowOf(Looper.getMainLooper())
+-            main.idle()
+-            val dialog = ShadowAlertDialog.getLatestAlertDialog()
+-            val root = dialog.window!!.decorView
+-            val dialogWidth = (minOf(widthDp, 540) * res.displayMetrics.density).toInt()
+-            root.measure(View.MeasureSpec.makeMeasureSpec(dialogWidth, View.MeasureSpec.EXACTLY),
+-                View.MeasureSpec.makeMeasureSpec((600 * res.displayMetrics.density).toInt(), View.MeasureSpec.AT_MOST))
+-            root.layout(0, 0, dialogWidth, root.measuredHeight)
+-            capture(root, dialogWidth, root.height, "r41/isolation-" + name.removePrefix("audio-"))
+-            dialog.cancel()
+-            main.idle()
+-            assertFalse(isolate.isChecked)
++            capturePanel("r42")
+             assertEquals(initial, WirelessCarPlaySettings.read(app))
+ 
+             control.performClick()
+             assertTrue(control.isChecked)
+             assertEquals(initial.copy(useCarBluetooth = true), WirelessCarPlaySettings.read(app))
+-            assertFalse(isolation.isEnabled)
++            assertFalse(isolation.isEnabled || isolate.isEnabled || isolate.isChecked)
+             capturePanel("r40")
+             assertTrue(row.performClick())
+             assertFalse(control.isChecked)
+-            assertTrue(isolation.isEnabled)
++            assertFalse(isolation.isEnabled || isolate.isEnabled || isolate.isChecked)
+             assertEquals(initial, WirelessCarPlaySettings.read(app))
+         } finally {
+             controller.pause().stop().destroy()
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R40MusicSettingTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R40MusicSettingTest.kt
+@@ -44,7 +44,7 @@
+     private fun all(view: View): List<View> = if (view is ViewGroup)
+         listOf(view) + (0 until view.childCount).flatMap { all(view.getChildAt(it)) } else listOf(view)
+ 
+-    @Test fun switchPersistsAndDisablingRestoresIsolationWithoutChangingAnyOtherSelection() {
++    @Test fun switchPersistsWithoutActivatingOrErasingTheOldIsolationSetting() {
+         val original = WirelessCarPlaySettings(enabled = true, useWifiDirect = true, sound = WirelessSound.STANDARD,
+             isolateBluetoothMedia = true, preferredPhone = "02:00:00:00:00:01", launchOnBluetooth = true)
+         original.save(app)
+@@ -54,11 +54,12 @@
+                 val views = all(host.get().findViewById(android.R.id.content))
+                 val toggle = views.filterIsInstance<Switch>().single { it.contentDescription == "用原车蓝牙播放" }
+                 val isolate = views.filterIsInstance<TextView>().single { it.text.startsWith("隔离车机蓝牙媒体") }
++                val dormant = views.filterIsInstance<Switch>().single { it.contentDescription == isolate.text.toString() }
+                 assertEquals(enabled, toggle.isChecked)
+-                assertEquals(!enabled, isolate.isEnabled)
++                assertFalse(isolate.isEnabled || dormant.isEnabled || dormant.isChecked)
+                 toggle.performClick()
+                 assertEquals(!enabled, toggle.isChecked)
+-                assertEquals(enabled, isolate.isEnabled)
++                assertFalse(isolate.isEnabled || dormant.isEnabled || dormant.isChecked)
+                 assertEquals(original.copy(useCarBluetooth = !enabled), WirelessCarPlaySettings.read(app))
+             } finally { host.pause().stop().destroy() }
+         }
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R40SelectionFlowTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R40SelectionFlowTest.kt
+@@ -74,45 +74,45 @@
+         }
+     }
+ 
+-    @Test fun cancelledIsolationStaysOffAndPlaybackRestoresTheSavedChoice() = settings { views ->
++    @Test fun isolationCannotOpenADialogAndMusicSwitchIsIndependentOfSoundMode() = settings { views ->
+         val isolate = views.filterIsInstance<Switch>().single { it.contentDescription == "隔离车机蓝牙媒体" }
++        val label = views.single { it.text == "隔离车机蓝牙媒体" }
++        val row = isolate.parent as View
+         val music = views.filterIsInstance<Switch>().single { it.contentDescription == "用原车蓝牙播放" }
+         val initial = WirelessCarPlaySettings.read(app)
+-        assertFalse(initial.isolateBluetoothMedia || isolate.isChecked)
+-        assertTrue(views.any { it.text.contains("Wi-Fi 接手投屏后") && it.text.contains("尝试暂停") })
+-        isolate.performClick()
+-        val message = requireNotNull(dialog().findViewById<TextView>(android.R.id.message)).text
+-        for (part in listOf("下次连接生效", "Wi-Fi 接手投屏后", "这台 iPhone", "保留蓝牙配对",
+-            "不主动断开通话", "彻底断开", "尝试恢复", "关闭这个开关")) {
+-            assertTrue(part, message.contains(part))
++        fun checkPaused() {
++            assertTrue(views.any { it.text == "已暂停，避免蓝牙断开后手机外放。" })
++            assertFalse(row.isEnabled || label.isEnabled || isolate.isEnabled || isolate.isChecked)
++            val previous = ShadowAlertDialog.getLatestAlertDialog()
++            val saved = WirelessCarPlaySettings.read(app)
++            row.performClick()
++            label.performClick()
++            isolate.performClick()
++            settle()
++            assertSame(previous, ShadowAlertDialog.getLatestAlertDialog())
++            assertFalse(isolate.isChecked)
++            assertEquals(saved, WirelessCarPlaySettings.read(app))
+         }
+-        assertFalse(isolate.isChecked)
+-        assertEquals(initial, WirelessCarPlaySettings.read(app))
+-        dialog().getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+-        settle()
+-        assertFalse(isolate.isChecked)
+-        assertEquals(initial, WirelessCarPlaySettings.read(app))
+-        isolate.performClick()
+-        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+-        settle()
+-        assertTrue(isolate.isChecked)
+-        assertEquals(initial.copy(isolateBluetoothMedia = true), WirelessCarPlaySettings.read(app))
++        assertFalse(initial.isolateBluetoothMedia || music.isChecked)
++        assertTrue(views.any { it.text.contains("CarPlay 增强") && it.text.contains("优先用 CarPlay") })
++        checkPaused()
+         music.performClick()
+         assertTrue(music.isChecked)
+-        assertFalse(isolate.isEnabled || isolate.isChecked)
++        assertEquals(initial.copy(useCarBluetooth = true), WirelessCarPlaySettings.read(app))
++        assertFalse(views.any { it.text.contains("优先用 CarPlay") })
++        checkPaused()
+         music.performClick()
+-        assertTrue(isolate.isEnabled && isolate.isChecked)
++        assertFalse(music.isChecked)
++        assertEquals(initial, WirelessCarPlaySettings.read(app))
+         views.single { it.text == "声音输出" }.performClick()
+         assertEquals(WirelessSound.entries.size, dialog().listView.count)
+         choose(WirelessSound.BLUETOOTH.ordinal)
+-        assertFalse(isolate.isEnabled || isolate.isChecked)
++        checkPaused()
+         assertFalse(music.isChecked)
+-        assertTrue(WirelessCarPlaySettings.read(app).isolateBluetoothMedia)
++        assertEquals(initial.copy(sound = WirelessSound.BLUETOOTH), WirelessCarPlaySettings.read(app))
+         views.single { it.text == "声音输出" }.performClick()
+         choose(initial.sound.ordinal)
+-        assertTrue(isolate.isChecked && isolate.isEnabled)
+-        isolate.performClick()
+-        assertFalse(isolate.isChecked)
++        checkPaused()
+         assertEquals(initial, WirelessCarPlaySettings.read(app))
+     }
+ }
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R41MicrophoneTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R41MicrophoneTest.kt
+@@ -23,14 +23,14 @@
+ @RunWith(RobolectricTestRunner::class)
+ @Config(sdk = [27], manifest = Config.NONE)
+ class R41MicrophoneTest {
+-    @Test fun isolatingBluetoothMediaKeepsCallSpeechAndAppInputOffers() {
++    @Test fun dormantIsolationSettingKeepsCallSpeechAndAppInputOffers() {
+         val base = AirPlayConfig("test", "02:00:00:00:00:02", "02:00:00:00:00:01",
+             "1", AirPlayDisplayConfig(800, 480), microphone = true, microphoneOpus = false)
+         for (sound in listOf(WirelessSound.STANDARD, WirelessSound.ENHANCED)) {
+             val settings = WirelessCarPlaySettings(enabled = true, sound = sound)
+-            val isolated = settings.copy(isolateBluetoothMedia = true).audioPlan(true)
+-            assertTrue(isolated.isolate)
+-            val config = isolated.applyTo(base)
++            val legacy = settings.copy(isolateBluetoothMedia = true).audioPlan(true)
++            assertFalse(legacy.isolate)
++            val config = legacy.applyTo(base)
+             assertEquals(settings.audioPlan(true).applyTo(base), config)
+             val formats = AirPlayInfoPlist.build(config)["audioFormats"] as List<*>
+             val inputs = formats.filterIsInstance<Map<*, *>>().filter {
+@@ -41,7 +41,7 @@
+         }
+     }
+ 
+-    @Test fun recorderStartupAndShutdownReachTheIsolationLogWithoutRealAudio() {
++    @Test fun recorderStartupAndShutdownReachDiagnosticsWithoutRealAudio() {
+         val app = RuntimeEnvironment.getApplication()
+         shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO, Manifest.permission.MODIFY_AUDIO_SETTINGS)
+         val events = CopyOnWriteArrayList<String>()
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R42SoundDialogTest.kt
+@@ -0,0 +1,199 @@
++import android.app.AlertDialog
++import android.content.pm.ApplicationInfo
++import android.content.res.Configuration
++import android.graphics.Bitmap
++import android.graphics.Canvas
++import android.graphics.Rect
++import android.os.Looper
++import android.view.View
++import android.view.ViewGroup
++import android.widget.Checkable
++import android.widget.LinearLayout
++import android.widget.ListView
++import android.widget.RadioButton
++import android.widget.TextView
++import com.carmore.app.SettingsTheme
++import com.carmore.app.WirelessCarPlaySettings
++import com.carmore.app.WirelessSettingsActivity
++import com.carmore.app.WirelessSound
++import java.io.File
++import org.junit.After
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.Robolectric
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.RuntimeEnvironment
++import org.robolectric.Shadows.shadowOf
++import org.robolectric.annotation.Config
++import org.robolectric.annotation.GraphicsMode
++import org.robolectric.shadows.ShadowAlertDialog
++
++// Test-only stand-in for the shell's default-package theme field n8.a.
++internal object n8 {
++    @JvmField var a = "light"
++}
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [27], manifest = Config.NONE)
++@GraphicsMode(GraphicsMode.Mode.NATIVE)
++class R42SoundDialogTest {
++    @After fun restoreAppearance() { n8.a = "light" }
++
++    @Test @Config(qualifiers = "zh-rCN-w1024dp-h600dp-land-mdpi")
++    fun car() = checkDialog("car", 1024, 1f, WirelessSound.ENHANCED)
++
++    @Test @Config(qualifiers = "zh-rCN-w360dp-h600dp-xhdpi")
++    fun narrow() = checkDialog("360", 360, 1.3f, WirelessSound.ENHANCED)
++
++    @Test @Config(qualifiers = "zh-rCN-w1024dp-h600dp-land-night-mdpi")
++    fun largeAndDark() = checkDialog("1024", 1024, 1.5f, WirelessSound.STANDARD, dark = true)
++
++    @Test @Config(qualifiers = "ar-rEG-ldrtl-w360dp-h600dp-xhdpi")
++    fun rightToLeft() = checkDialog("rtl", 360, 1.5f, WirelessSound.BLUETOOTH, rtl = true)
++
++    private fun labels(view: View): List<TextView> = when (view) {
++        is TextView -> listOf(view)
++        is ViewGroup -> (0 until view.childCount).flatMap { labels(view.getChildAt(it)) }
++        else -> emptyList()
++    }
++
++    private fun ViewGroup.boundsOf(child: View) = Rect(0, 0, child.width, child.height).apply {
++        offsetDescendantRectToMyCoords(child, this)
++    }
++
++    private fun assertReadable(view: TextView) {
++        val layout = requireNotNull(view.layout)
++        val label = view.text.toString()
++        assertTrue(label, view.isShown && label.isNotBlank() && view.width > 0 && view.lineCount > 0)
++        assertTrue(label, layout.height <= view.height)
++        assertEquals(label, layout.text.length, layout.getLineEnd(view.lineCount - 1))
++        for (line in 0 until view.lineCount) {
++            assertEquals(label, 0, layout.getEllipsisCount(line))
++            assertTrue(label, layout.getLineMax(line) <= layout.width + 1f)
++        }
++    }
++
++    // Inspect actual ListView children, including options initially below the fold.
++    private fun rowAt(list: ListView, position: Int): LinearLayout {
++        if (position !in list.firstVisiblePosition..list.lastVisiblePosition) {
++            list.setSelectionFromTop(position, 0)
++            list.layout(list.left, list.top, list.right, list.bottom)
++        }
++        return requireNotNull(list.getChildAt(position - list.firstVisiblePosition)) as LinearLayout
++    }
++
++    private fun checkRows(list: ListView, expected: WirelessSound, rtl: Boolean) {
++        val names = listOf("CarPlay 增强", "CarPlay 标准", "仅蓝牙（试用）")
++        assertEquals(ListView.CHOICE_MODE_SINGLE, list.choiceMode)
++        assertEquals(names.size, list.count)
++        assertEquals(expected.ordinal, list.checkedItemPosition)
++        val columns = mutableSetOf<Int>()
++        for ((position, name) in names.withIndex()) {
++            val row = rowAt(list, position)
++            val radio = labels(row).filterIsInstance<RadioButton>().single()
++            val text = labels(row).filter { it !is RadioButton && it.isShown }
++            assertEquals(2, text.size)
++            assertEquals(name, text.first().text.toString())
++            assertEquals(expected.ordinal == position, (row as Checkable).isChecked)
++            assertEquals(expected.ordinal == position, radio.isChecked)
++            assertEquals(rtl, row.layoutDirection == View.LAYOUT_DIRECTION_RTL)
++            val button = row.boundsOf(radio)
++            assertTrue(radio.isShown && !button.isEmpty && button.left >= 0 && button.right <= row.width)
++            assertTrue(button.top >= 0 && button.bottom <= row.height)
++            columns.add(list.boundsOf(radio).centerX())
++            val (title, detail) = text.map {
++                assertReadable(it)
++                val bounds = row.boundsOf(it)
++                assertTrue(name, bounds.left >= 0 && bounds.top >= 0 &&
++                    bounds.right <= row.width && bounds.bottom <= row.height)
++                assertTrue(name, bounds.right <= button.left || button.right <= bounds.left)
++                bounds
++            }
++            assertTrue(name, title.bottom <= detail.top)
++        }
++        assertEquals("Radio buttons must line up", 1, columns.size)
++    }
++
++    private fun capture(root: View, name: String, dark: Boolean) {
++        val bitmap = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
++        try {
++            val canvas = Canvas(bitmap)
++            canvas.drawColor(if (dark) 0xff12151a.toInt() else 0xffe9eef6.toInt())
++            root.jumpDrawablesToCurrentState()
++            root.draw(canvas)
++            val dir = File("build/reports/r42").apply { mkdirs() }
++            dir.resolve("sound-$name.png").outputStream().use {
++                assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
++            }
++        } finally {
++            bitmap.recycle()
++        }
++    }
++
++    private fun checkDialog(name: String, widthDp: Int, scale: Float, initial: WirelessSound,
++                            dark: Boolean = false, rtl: Boolean = false) {
++        n8.a = if (dark) "dark" else "light"
++        val app = RuntimeEnvironment.getApplication()
++        val saved = WirelessCarPlaySettings(enabled = true, useWifiDirect = true, sound = initial)
++        saved.save(app)
++        val controller = Robolectric.buildActivity(WirelessSettingsActivity::class.java)
++        val activity = controller.get()
++        val res = activity.resources
++        val original = Configuration(res.configuration)
++        val info = activity.applicationInfo
++        val oldFlags = info.flags
++        info.flags = oldFlags or ApplicationInfo.FLAG_SUPPORTS_RTL
++        res.updateConfiguration(Configuration(original).apply { fontScale = scale }, res.displayMetrics)
++        val main = shadowOf(Looper.getMainLooper())
++        val width = (minOf(widthDp, 540) * res.displayMetrics.density).toInt()
++        val height = (600 * res.displayMetrics.density).toInt()
++        controller.setup()
++        try {
++            assertEquals(dark, SettingsTheme.isDark(activity))
++            val sound = labels(activity.findViewById(android.R.id.content)).single { it.text.toString() == "声音输出" }
++            fun open(): AlertDialog {
++                assertTrue(sound.performClick())
++                main.idle()
++                val dialog = ShadowAlertDialog.getLatestAlertDialog()
++                assertTrue(dialog.isShowing)
++                val root = dialog.window!!.decorView
++                root.layoutDirection = res.configuration.layoutDirection
++                root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.AT_MOST))
++                root.layout(0, 0, width, root.measuredHeight)
++                assertTrue(root.height in 1..height && dialog.listView.height > 0)
++                return dialog
++            }
++            val first = open()
++            val root = first.window!!.decorView
++            val cancel = requireNotNull(first.getButton(AlertDialog.BUTTON_NEGATIVE))
++            assertEquals("取消", cancel.text.toString())
++            assertReadable(labels(root).first { it.text.contains("声音输出") })
++            assertReadable(cancel)
++            capture(root, name, dark)
++            checkRows(first.listView, initial, rtl)
++            assertTrue(cancel.performClick())
++            main.idle()
++            assertFalse(first.isShowing)
++            assertEquals(saved, WirelessCarPlaySettings.read(app))
++
++            val second = open()
++            val list = second.listView
++            val next = WirelessSound.entries[(initial.ordinal + 1) % list.count]
++            val item = rowAt(list, next.ordinal)
++            assertTrue(list.performItemClick(item, next.ordinal, list.getItemIdAtPosition(next.ordinal)))
++            main.idle()
++            assertFalse(second.isShowing)
++            assertEquals(saved.copy(sound = next), WirelessCarPlaySettings.read(app))
++            val reopened = open()
++            checkRows(reopened.listView, next, rtl)
++            reopened.dismiss()
++            main.idle()
++        } finally {
++            controller.pause().stop().destroy()
++            info.flags = oldFlags
++            res.updateConfiguration(original, res.displayMetrics)
++        }
++    }
++}
+--- a/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/airplay/AirPlayConfig.kt
++++ b/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/airplay/AirPlayConfig.kt
+@@ -105,6 +105,8 @@
+      * restricted the same way, because the iPhone picks one format for both directions.
+      */
+     val callAtCallRate: Boolean = false,
++    /** Opt in to a wider AAC-LC music offer on wireless CarPlay. */
++    val preferWirelessCarPlayMusic: Boolean = false,
+ )
+ 
+ /** The offer, SETUP and controls must all honor the user's audio-output setting. */
+--- a/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/airplay/AirPlayInfoPlist.kt
++++ b/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/airplay/AirPlayInfoPlist.kt
+@@ -17,6 +17,8 @@
+     private const val CARPLAY_FEATURES = 0x615653aee2L
+     private const val CARPLAY_AUDIO_FEATURES = 0x10004540a00L
+     private val CARPLAY_FEATURES_NO_AUDIO = CARPLAY_FEATURES and CARPLAY_AUDIO_FEATURES.inv()
++    private const val AAC_LC_44K_STEREO = 0x400000
++    private const val AAC_LC_48K_STEREO = 0x800000
+ 
+     private const val RESOURCE_SCREEN = 1
+     private const val RESOURCE_AUDIO = 2
+@@ -49,9 +51,9 @@
+             "modes" to modes(),
+         )
+         if (!config.disableAudioOutput) {
+-            info["audioLatencies"] = audioLatencies()
++            info["audioLatencies"] = audioLatencies(config)
+             info["audioFormats"] = audioFormats(config.entertainmentSampleRate, config.microphone, config.mainBufferedAudio, config.microphoneOpus,
+-                config.speechWithout8And16Khz, config.callAtCallRate)
++                config.speechWithout8And16Khz, config.callAtCallRate, config.preferWirelessCarPlayMusic)
+         }
+         info["extendedFeatures"] = listOf("vocoderInfo", "enhancedRequestCarUI")
+         info["displays"] = displays
+@@ -102,7 +104,7 @@
+         ),
+     )
+ 
+-    private fun audioLatencies(): List<Map<String, Any?>> {
++    private fun audioLatencies(config: AirPlayConfig): List<Map<String, Any?>> {
+         fun base(type: Int, audioType: String? = null): Map<String, Any?> {
+             val entry = linkedMapOf<String, Any?>(
+                 "type" to type,
+@@ -112,11 +114,16 @@
+             if (audioType != null) entry["audioType"] = audioType
+             return entry
+         }
+-        return listOf(
++        val latencies = mutableListOf(
+             base(100), base(100, "default"), base(100, "media"), base(100, "telephony"),
+             base(100, "speechRecognition"), base(100, "alert"), base(101), base(101, "default"),
+             base(102, "default"),
+         )
++        if (config.preferWirelessCarPlayMusic) {
++            latencies.add(base(102, "media"))
++            if (config.bufferedAudioOutputEnabled) latencies.add(base(BufferedAudioStream.STREAM_TYPE, "media"))
++        }
++        return latencies
+     }
+ 
+     private fun audioFormats(
+@@ -126,6 +133,7 @@
+         microphoneOpus: Boolean = true,
+         speechWithout8And16Khz: Boolean = false,
+         callAtCallRate: Boolean = false,
++        preferWirelessCarPlayMusic: Boolean = false,
+     ): List<Map<String, Any?>> {
+         fun format(type: Int, audioType: String, outputFormats: Int, inputFormats: Int? = null): Map<String, Any?> {
+             val entry = linkedMapOf<String, Any?>(
+@@ -144,7 +152,11 @@
+         val speech = if (speechWithout8And16Khz) pcm and 0x3c.inv() else pcm
+         val pcmMono = 0x154 or (if (is48) 0x4000 else 0x400)
+         val opus = 0x70000000
+-        val aacLc = if (is48) 0x800000 else 0x400000
++        val aacLc = when {
++            preferWirelessCarPlayMusic -> AAC_LC_44K_STEREO or AAC_LC_48K_STEREO
++            is48 -> AAC_LC_48K_STEREO
++            else -> AAC_LC_44K_STEREO
++        }
+         // Calls at their own rate: PCM mono at the vocoder rates (8, 16, 24, 32 kHz), no Opus and no 44.1/48 kHz.
+         val telephonyOutput = if (callAtCallRate) 0x154 else pcmMono or opus
+         val pcmInput = if (microphone) pcmMono else null
+--- a/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/airplay/AirPlaySession.kt
++++ b/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/airplay/AirPlaySession.kt
+@@ -53,6 +53,7 @@
+     fun onCommand(session: AirPlaySession, type: String, params: Map<String, Any?>) {}
+     /** Fixed route events only. Never forward a peer-provided string or plist. */
+     fun onAudioRouteDiagnostic(session: AirPlaySession, event: String) {}
++    fun onMainAudioAvailableToRelease(session: AirPlaySession) {}
+     /** Video in car: a playback message on a remote control session (X-Apple-StreamID). */
+     fun onRemoteControlMessage(session: AirPlaySession, streamId: Long, message: Map<String, Any?>) {}
+     /** Video in car: requestUI "videoplayback:", the iPhone asks the car to show its video player. */
+@@ -105,7 +106,15 @@
+     internal var deviceBtMac = ""
+     internal val activeStreams = linkedSetOf<Int>()
+     private var reportedBufferedDecline = false
++    private val reportedAudioSetups = mutableSetOf<Int>()
++    private val audioRouteLock = Any()
+     private var lastAudioEntity: String? = null
++    private var carOwnsMainAudio = false
++    private var speechActive = false
++    private var callActive = false
++    private var mainAudioBusy = false
++    private var releaseSent = false
++    private var pendingAudioCseq: Int? = null
+ 
+     /** Counts the iPhone's cluster stream setups; 0 while no cluster stream is up. */
+     @Volatile var clusterStream = 0
+@@ -120,8 +129,8 @@
+     internal val isClosed: Boolean get() = closed.get()
+     private val notified = AtomicBoolean(false)
+     private var eventServer: ServerSocket? = null
+-    private var eventSocket: Socket? = null
+-    private var eventCipher: ControlCipher? = null
++    @Volatile private var eventSocket: Socket? = null
++    @Volatile private var eventCipher: ControlCipher? = null
+     private var eventCseq = 0
+     private var pendingNightMode: Boolean? = null
+     private val firstTouchSendLogged = AtomicBoolean(false)
+@@ -320,6 +329,48 @@
+ 
+     fun sendCommand(command: Map<String, Any?>): Boolean = synchronized(eventWriteLock) {
+         sendCommandLocked(command)
++    }
++
++    val canReleaseMainAudioForCarPlay: Boolean get() = synchronized(audioRouteLock) {
++        config.preferWirelessCarPlayMusic && !config.disableAudioOutput && !closed.get() &&
++            eventSocket != null && eventCipher != null && !releaseSent && carOwnsMainAudio &&
++            !speechActive && !callActive && !mainAudioBusy
++    }
++
++    private fun notifyAudioAvailable() {
++        if (canReleaseMainAudioForCarPlay) runCatching { listener.onMainAudioAvailableToRelease(this) }
++    }
++
++    /** True means one untake was written. Only later resource/stream reports indicate the route. */
++    fun releaseMainAudioForCarPlay(): Boolean = synchronized(eventWriteLock) {
++        synchronized(audioRouteLock) {
++            if (!canReleaseMainAudioForCarPlay) return false
++            releaseSent = true
++            // Register before the write, since the event reader can receive an immediate response.
++            pendingAudioCseq = eventCseq + 1
++        }
++        val sent = sendCommandLocked(mapOf("type" to "changeModes", "params" to mapOf(
++            "resources" to listOf(mapOf("resourceID" to 2, "transferType" to 2)))))
++        if (!sent) synchronized(audioRouteLock) {
++            releaseSent = false
++            pendingAudioCseq = null
++        }
++        sent
++    }
++
++    private fun observeAudioReply(message: RtspMessage.Request) {
++        val cseq = message.headers["cseq"]?.toIntOrNull() ?: return
++        val outcome = when (message.path.toIntOrNull() ?: 0) {
++            in 100..199 -> return
++            in 200..299 -> "ok"
++            in 300..599 -> "rejected"
++            else -> "unknown"
++        }
++        synchronized(audioRouteLock) {
++            if (pendingAudioCseq != cseq) return
++            pendingAudioCseq = null
++        }
++        audioRouteEvent("change_modes response=$outcome")
+     }
+ 
+     /**
+@@ -681,7 +732,19 @@
+         debugLog("airplay SETUP keys=${dict.keys.sorted()}")
+         val streams = dict["streams"] as? List<*>
+         if (streams != null) {
+-            val responseStreams = handleStreams(streams)
++            // The control thread owns activeStreams. Publish a snapshot for the event writer,
++            // including time spent inside the media handler before a SETUP has been accepted.
++            val requested = streams.mapNotNull { long((it as? Map<*, *>)?.get("type"))?.toInt() }
++                .filter { it in MAIN_AUDIO_TYPES }
++            if (requested.isNotEmpty()) synchronized(audioRouteLock) { mainAudioBusy = true }
++            val responseStreams = try {
++                if (config.preferWirelessCarPlayMusic) for (type in requested) {
++                    if (reportedAudioSetups.add(type)) audioRouteEvent("setup type=$type stage=requested")
++                }
++                handleStreams(streams)
++            } finally {
++                refreshMainAudioBusy()
++            }
+             debugLog("airplay SETUP response streams=$responseStreams")
+             val body = BplistCodec.encode(linkedMapOf("streams" to responseStreams))
+             trace { "airplay SETUP response bplistHex=${body.toHex()}" }
+@@ -783,16 +846,45 @@
+         runCatching { listener.onAudioRouteDiagnostic(this, event) }
+     }
+ 
++    private fun refreshMainAudioBusy() = synchronized(audioRouteLock) {
++        mainAudioBusy = activeStreams.any { it in MAIN_AUDIO_TYPES }
++    }
++
+     private fun observeAudioMode(params: Map<String, Any?>) {
+         val modes = params["modes"] as? Map<*, *> ?: params
+-        val resources = modes["resources"] as? List<*> ?: return
+-        val audio = resources.singleOrNull { (it as? Map<*, *>)?.get("resourceID") == 2L } as? Map<*, *> ?: return
+-        // Report only the wire enum, without guessing which device owns the speakers.
+-        val raw = (audio["entity"] ?: audio["entityID"]) as? Long
+-        val entity = raw?.takeIf { it in 0L..2L }?.toString() ?: "unknown"
+-        if (entity == lastAudioEntity) return
+-        lastAudioEntity = entity
+-        audioRouteEvent("modes_changed resource=2 entity=$entity")
++        val resources = modes["resources"] as? List<*>
++        val audio = resources?.filter { (it as? Map<*, *>)?.get("resourceID") == 2L }.orEmpty()
++        val states = modes["appStates"] as? List<*>
++        var report: String? = null
++        synchronized(audioRouteLock) {
++            // Partial updates must not clear an ongoing call or speech session.
++            for (entry in states.orEmpty()) {
++                val state = entry as? Map<*, *> ?: continue
++                // modesChanged may use entity alone. Only explicit idle values are safe;
++                // an unknown value or a conflict between fields must keep the guard up.
++                val missing = "state" !in state && "entity" !in state
++                val active = ("entity" in state && state["entity"] != 0L) ||
++                    ("state" in state && state["state"] != false && state["state"] != 0L)
++                when (state["appStateID"]) {
++                    1L -> {
++                        val mode = (state["speechMode"] as? Number)?.toDouble()
++                        speechActive = active || if ("speechMode" in state) mode != -1.0 else missing
++                    }
++                    2L -> callActive = active || missing
++                }
++            }
++            if (audio.isNotEmpty()) {
++                val item = audio.singleOrNull() as? Map<*, *>
++                val raw = (item?.get("entity") ?: item?.get("entityID")) as? Long
++                carOwnsMainAudio = raw == 2L && item != null &&
++                    ("permanentEntity" !in item || item["permanentEntity"] == 2L)
++                val entity = raw?.takeIf { it in 0L..2L }?.toString() ?: "unknown"
++                if (entity != lastAudioEntity) report = "modes_changed resource=2 entity=$entity"
++                lastAudioEntity = entity
++            }
++        }
++        report?.let(::audioRouteEvent)
++        notifyAudioAvailable()
+     }
+ 
+     private fun handleCommand(request: RtspMessage.Request): RtspMessage.Response {
+@@ -848,6 +940,7 @@
+         } else {
+             types.forEach { type -> if (activeStreams.remove(type)) media.onTeardown(this, type) }
+         }
++        refreshMainAudioBusy()
+         if (STREAM_TYPE_ALT_SCREEN !in activeStreams) clearClusterContent()
+         return RtspMessage.Response(status = 200)
+     }
+@@ -946,6 +1039,7 @@
+             val videoDelivery = videoPlaybackAvailability.setEventReady(true)
+             debugLog("airplay video event ready availability=$videoDelivery")
+             reapplyClusterContent()
++            notifyAudioAvailable()
+             runEventRead(socket)
+         } catch (error: Exception) {
+             if (!closed.get()) {
+@@ -978,7 +1072,10 @@
+                 val parsed = RtspMessage.parseMessages(plaintext)
+                 plaintext = parsed.rest
+                 for (message in parsed.messages) {
+-                    if (message.method.startsWith("RTSP/") || message.method.startsWith("HTTP/")) continue
++                    if (message.method.startsWith("RTSP/") || message.method.startsWith("HTTP/")) {
++                        if (config.preferWirelessCarPlayMusic) observeAudioReply(message)
++                        continue
++                    }
+                     debugLog(
+                         "airplay event rx ${message.method} ${message.path} cseq=${message.headers["cseq"] ?: "-"} body=${message.body.size}",
+                     )
+@@ -991,6 +1088,12 @@
+                     synchronized(eventWriteLock) {
+                         output.write(cipher.encrypt(response))
+                         output.flush()
++                    }
++                    if (message.method == "POST" && message.path.endsWith("/command")) {
++                        val body = runCatching { asMap(BplistCodec.decode(message.body)) }.getOrNull()
++                        if (body?.get("type") == "modesChanged") {
++                            asMap(body["params"])?.let(::observeAudioMode)
++                        }
+                     }
+                 }
+             }
+@@ -1025,6 +1128,7 @@
+         const val STREAM_TYPE_MAIN_HIGH_AUDIO = 102
+         const val STREAM_TYPE_DATA = 130
+         const val STREAM_TYPE_MAIN_BUFFERED_AUDIO = 103
++        private val MAIN_AUDIO_TYPES = setOf(STREAM_TYPE_MAIN_AUDIO, STREAM_TYPE_MAIN_HIGH_AUDIO, STREAM_TYPE_MAIN_BUFFERED_AUDIO)
+         private val BUFFERED_AUDIO_METHODS = setOf("SETRATE", "SETRATEANCHORTIME", "GETANCHOR", "FLUSHBUFFERED")
+ 
+         const val READ_CHUNK_BYTES = 16 * 1024
+--- a/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayController.kt
++++ b/DiPlay-engine/shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayController.kt
+@@ -359,6 +359,13 @@
+     @Volatile private var wirelessTunnelChannel: Iap2Session? = null
+     @Volatile private var authenticatedMediaTunnel: Iap2Session? = null
+     @Volatile private var mediaHandoffSession: AirPlaySession? = null
++    // A later change of source (e.g. to the radio) must stay with the driver.
++    @Volatile var musicProjectionVisible = true
++    @Volatile private var musicHandoffAt = 0L
++    @Volatile private var musicHandoffComplete: AirPlaySession? = null
++    private val nativeMusicPreferred = config.transport == CarPlayTransport.WIRELESS &&
++        !config.isolateWirelessBluetoothMedia && airPlayConfig.preferWirelessCarPlayMusic &&
++        !airPlayConfig.disableAudioOutput
+     @Volatile var mediaIsolationListener: ((String) -> Unit)? = null
+     @Volatile private var wirelessRuntimeIdentification: Iap2IdentificationConfig? = null
+     @Volatile private var wirelessAirPlayEndpoint: Iap2WirelessCarPlayEndpoint? = null
+@@ -528,8 +535,13 @@
+             if (activeSession === session) videoListener?.onVideoUiRequested()
+         }
+ 
++        override fun onMainAudioAvailableToRelease(session: AirPlaySession) {
++            offerMusicToCarPlay(session, wirelessGeneration.get())
++        }
++
+         override fun onAudioRouteDiagnostic(session: AirPlaySession, event: String) {
+-            if (config.isolateWirelessBluetoothMedia && !closed && !session.isClosed) {
++            // The host can observe route changes without requesting any changes to Bluetooth.
++            if (config.transport == CarPlayTransport.WIRELESS && !closed && !session.isClosed) {
+                 uiListener?.onAudioRouteDiagnostic(session, event)
+             }
+         }
+@@ -1366,6 +1378,7 @@
+             wirelessMediaPeer = null
+             authenticatedMediaTunnel = null
+             mediaHandoffSession = null
++            musicHandoffComplete = null
+             wirelessHandoffRequested.set(false)
+             wirelessTunnelReady.set(false)
+             wirelessActiveReported.set(false)
+@@ -1933,7 +1946,10 @@
+                         true
+                     }
+                 }
+-                if (firstFrame) uiListener?.onVideoFrameRendered(session)
++                if (firstFrame) {
++                    uiListener?.onVideoFrameRendered(session)
++                    offerMusicToCarPlay(session, generation)
++                }
+             }
+ 
+             override fun onDebugLog(message: String) {
+@@ -1950,12 +1966,34 @@
+         }
+ 
+     private fun acceptHandoff(session: AirPlaySession): Boolean {
+-        if (!config.isolateWirelessBluetoothMedia) return wirelessHandoffRequested.compareAndSet(false, true)
++        if (!config.isolateWirelessBluetoothMedia && !nativeMusicPreferred)
++            return wirelessHandoffRequested.compareAndSet(false, true)
+         return synchronized(wirelessResourceLock) {
+             if (closed || activeSession !== session || session.isClosed ||
+                 !wirelessHandoffRequested.compareAndSet(false, true)) return@synchronized false
+             mediaHandoffSession = session
+             true
++        }
++    }
++
++    // Only return a native audio claim on the current, authenticated, visible projection.
++    // Serialize with other event-channel commands. No PLAY key and no Bluetooth profile changes.
++    private fun offerMusicToCarPlay(session: AirPlaySession, generation: Int) {
++        if (!nativeMusicPreferred || musicHandoffComplete !== session) return
++        val tunnel = authenticatedMediaTunnel ?: return
++        fun ready() = musicProjectionVisible && SystemClock.elapsedRealtime() - musicHandoffAt in 0L..12_000L &&
++            !isStaleWirelessRun(generation) && activeSession === session &&
++            musicHandoffComplete === session && wirelessTunnelChannel === tunnel && !tunnel.isClosed &&
++            wirelessConnectionProof.hasRenderedFrame(generation) && session.canReleaseMainAudioForCarPlay
++        if (!ready()) return
++        try {
++            touchExecutor.execute {
++                if (ready() && session.releaseMainAudioForCarPlay()) {
++                    sessionListener.onAudioRouteDiagnostic(session, "change_modes release=sent")
++                }
++            }
++        } catch (_: java.util.concurrent.RejectedExecutionException) {
++            // The session ended between the eligibility check and scheduling the command.
+         }
+     }
+ 
+@@ -1985,7 +2023,7 @@
+             if (closed || phase != Phase.WIRELESS || generation != wirelessGeneration.get() ||
+                 wirelessFailureReported.get()) return
+             if (wirelessTunnelChannel !== channel) return
+-            if (config.isolateWirelessBluetoothMedia) authenticatedMediaTunnel = channel
++            if (config.isolateWirelessBluetoothMedia || nativeMusicPreferred) authenticatedMediaTunnel = channel
+             wirelessTunnelReady.set(true)
+         }
+         wirelessConnectionProof.authenticated(generation)
+@@ -2012,6 +2050,11 @@
+                     debugLog("wireless handoff ready; closing Bluetooth bootstrap transport")
+                     closeBluetoothBootstrapTransport()
+                     isolateAfterHandoff(generation)
++                    if (nativeMusicPreferred) {
++                        musicHandoffAt = SystemClock.elapsedRealtime()
++                        musicHandoffComplete = mediaHandoffSession
++                        musicHandoffComplete?.let { offerMusicToCarPlay(it, generation) }
++                    }
+                     onStatus(CarPlayStatus.WirelessActive, generation)
+                 }
+             },
+@@ -2984,6 +3027,7 @@
+             wirelessMediaPeer = null
+             authenticatedMediaTunnel = null
+             mediaHandoffSession = null
++            musicHandoffComplete = null
+             if (config.isolateWirelessBluetoothMedia) WirelessBluetoothMedia.release(this)
+             val owner = firstTcpWatchdog?.listener
+             firstTcpWatchdog?.terminate()
+--- /dev/null
++++ b/DiPlay-engine/shared/src/test/java/com/shilapi/xcertplay/airplay/R42AudioRouteEventsTest.kt
+@@ -0,0 +1,193 @@
++package com.shilapi.xcertplay.airplay
++
++import java.io.ByteArrayInputStream
++import java.io.ByteArrayOutputStream
++import java.net.Socket
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [29], manifest = Config.NONE)
++class R42AudioRouteEventsTest {
++    private val events = mutableListOf<String>()
++    private var eligible = 0
++    private val duringSetup = mutableListOf<Boolean>()
++
++    private fun session(enabled: Boolean = true, muted: Boolean = false) = AirPlaySession(
++        Socket(), AirPlayConfig("test", "02:00:00:00:00:02", "02:00:00:00:00:01", "1.0",
++            main = AirPlayDisplayConfig(800, 480), mainBufferedAudio = true,
++            preferWirelessCarPlayMusic = enabled, disableAudioOutput = muted),
++        AirPlayIdentity.generate(), PairingStore(), null,
++        object : AirPlaySessionListener {
++            override fun onAudioRouteDiagnostic(session: AirPlaySession, event: String) { events += event }
++            override fun onMainAudioAvailableToRelease(session: AirPlaySession) {
++                eligible++
++                error("observer unavailable")
++            }
++        },
++        object : AirPlayMediaHandler {
++            override fun onAudio(session: AirPlaySession, type: Int, stream: Map<String, Any?>): Map<String, Any?> {
++                duringSetup += session.canReleaseMainAudioForCarPlay
++                return mapOf("type" to type)
++            }
++            override fun onBufferedAudio(session: AirPlaySession, stream: Map<String, Any?>) =
++                onAudio(session, 103, stream)
++        },
++    )
++
++    private class EventSocket : Socket() {
++        val bytes = ByteArrayOutputStream()
++        var incoming = ByteArray(0)
++        override fun getOutputStream() = bytes
++        override fun getInputStream() = ByteArrayInputStream(incoming)
++        fun messages() = RtspMessage.parseMessages(
++            ControlCipher(ByteArray(32), ByteArray(32)).decrypt(bytes.toByteArray()).data).messages
++    }
++
++    private fun AirPlaySession.ready(): EventSocket {
++        val event = EventSocket()
++        for ((key, value) in listOf("eventSocket" to event, "eventCipher" to ControlCipher(ByteArray(32), ByteArray(32)))) {
++            javaClass.getDeclaredField(key).apply { isAccessible = true }.set(this, value)
++        }
++        return event
++    }
++
++    private fun AirPlaySession.request(method: String, body: Map<String, Any?>) {
++        val request = RtspMessage.Request(method, "/command", "RTSP/1.0", emptyMap(), BplistCodec.encode(body))
++        val response = javaClass.getDeclaredMethod("handle", RtspMessage.Request::class.java)
++            .apply { isAccessible = true }.invoke(this, request) as RtspMessage.Response
++        assertEquals(200, response.status ?: 200)
++    }
++
++    private fun modes(params: Map<String, Any?>) = mapOf("type" to "modesChanged", "params" to params)
++    private fun owner(entity: Any, permanent: Any? = null): Map<String, Any?> {
++        val item = mutableMapOf("resourceID" to 2, "entity" to entity)
++        if (permanent != null) item["permanentEntity"] = permanent
++        return modes(mapOf("resources" to listOf(item)))
++    }
++
++    @Test fun onlyConfirmedCarOwnershipAndEnabledOutputAllowOneUntake() {
++        for (session in listOf(session(enabled = false), session(muted = true))) session.use {
++            val event = it.ready()
++            it.request("POST", owner(2))
++            assertFalse(it.releaseMainAudioForCarPlay())
++            assertEquals(0, event.bytes.size())
++        }
++        session().use {
++            val event = it.ready()
++            assertFalse(it.releaseMainAudioForCarPlay())
++            for (blocked in listOf(owner(1), owner(0), owner("private"), owner(2, 1), owner(2, "private"))) {
++                it.request("POST", blocked)
++                assertFalse(it.releaseMainAudioForCarPlay())
++            }
++            it.request("POST", owner(2, 2))
++            assertEquals(1, eligible)
++            assertTrue(it.releaseMainAudioForCarPlay())
++            it.request("POST", owner(2))
++            assertFalse(it.releaseMainAudioForCarPlay())
++            val sent = event.messages().single()
++            assertEquals("/command", sent.path)
++            assertEquals(mapOf("type" to "changeModes", "params" to mapOf("resources" to listOf(
++                mapOf("resourceID" to 2L, "transferType" to 2L)))), BplistCodec.decode(sent.body))
++            assertTrue(events.none { entry -> "private" in entry })
++        }
++    }
++
++    @Test fun lateChannelIsRetryableAndClosedSessionCannotSend() {
++        session().use {
++            it.request("POST", owner(2))
++            assertFalse(it.releaseMainAudioForCarPlay())
++            assertEquals(0, eligible)
++            it.ready()
++            assertTrue(it.releaseMainAudioForCarPlay())
++        }
++        session().use {
++            it.ready()
++            it.request("POST", owner(2))
++            it.close()
++            assertFalse(it.releaseMainAudioForCarPlay())
++        }
++    }
++
++    @Test fun speechAndCallsRemainProtectedAcrossPartialChanges() {
++        session().use { session ->
++            session.ready()
++            fun state(id: Int, field: String, value: Any) = session.request("POST", modes(
++                mapOf("appStates" to listOf(mapOf("appStateID" to id, field to value)))))
++            state(1, "speechMode", 1)
++            session.request("POST", owner(2))
++            assertFalse(session.releaseMainAudioForCarPlay())
++            state(2, "state", true)
++            state(1, "speechMode", -1)
++            assertFalse(session.releaseMainAudioForCarPlay())
++            state(2, "state", false)
++            assertTrue(session.canReleaseMainAudioForCarPlay)
++            session.request("POST", owner(1))
++            assertFalse(session.releaseMainAudioForCarPlay())
++        }
++    }
++
++    @Test fun onlyAnIdleEntityClearsSpeechOrCallProtection() {
++        session().use { session ->
++            session.ready()
++            session.request("POST", owner(2))
++            for (id in listOf(1, 2)) {
++                fun appState(entity: Any) = session.request("POST", modes(mapOf("appStates" to listOf(
++                    mapOf("appStateID" to id, "entity" to entity)))))
++                for (active in listOf(1, 2, 99, "private")) {
++                    appState(active)
++                    assertFalse(session.releaseMainAudioForCarPlay())
++                }
++                appState(0)
++                assertTrue(session.canReleaseMainAudioForCarPlay)
++                session.request("POST", modes(mapOf("appStates" to listOf(
++                    mapOf("appStateID" to id, "entity" to 1, "state" to false)))))
++                assertFalse(session.releaseMainAudioForCarPlay())
++                appState(0)
++            }
++            assertTrue(events.none { entry -> "private" in entry })
++        }
++    }
++
++    @Test fun eachMainStreamBlocksDuringSetupAndUntilTeardown() {
++        session().use { session ->
++            session.ready()
++            session.request("POST", owner(2))
++            for (type in listOf(100, 102, 103)) {
++                val body = mapOf("streams" to listOf(mapOf("type" to type, "audioType" to "telephony")))
++                session.request("SETUP", body)
++                assertFalse(session.releaseMainAudioForCarPlay())
++                assertTrue("setup type=$type stage=requested" in events)
++                session.request("TEARDOWN", body)
++                assertTrue(session.canReleaseMainAudioForCarPlay)
++            }
++            assertEquals(listOf(false, false, false), duringSetup)
++        }
++    }
++
++    @Test fun eventRepliesMatchOnlyOurCseqAndInboundModesStillGetAcknowledged() {
++        session().use { session ->
++            val event = session.ready()
++            session.request("POST", owner(2))
++            assertTrue(session.sendCommand(mapOf("type" to "showUI")))
++            assertTrue(session.releaseMainAudioForCarPlay())
++            val body = BplistCodec.encode(owner(1))
++            val wire = "RTSP/1.0 400 private\r\nCSeq: 1\r\n\r\n" +
++                "RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n" +
++                "RTSP/1.0 500 private\r\nCSeq: 2\r\n\r\n" +
++                "POST /command RTSP/1.0\r\nCSeq: 77\r\nContent-Length: ${body.size}\r\n\r\n"
++            event.incoming = ControlCipher(ByteArray(32), ByteArray(32)).encrypt(wire.toByteArray() + body)
++            session.javaClass.getDeclaredMethod("runEventRead", Socket::class.java)
++                .apply { isAccessible = true }.invoke(session, event)
++            assertEquals(listOf("modes_changed resource=2 entity=2", "change_modes response=ok",
++                "modes_changed resource=2 entity=1"), events)
++            assertEquals("200", event.messages().last().path)
++            assertEquals("77", event.messages().last().headers["cseq"])
++        }
++    }
++}
+--- /dev/null
++++ b/DiPlay-engine/shared/src/test/java/com/shilapi/xcertplay/airplay/R42WirelessMusicFormatsTest.kt
+@@ -0,0 +1,67 @@
++package com.shilapi.xcertplay.airplay
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class R42WirelessMusicFormatsTest {
++    private val base = AirPlayConfig(
++        "test", "02:00:00:00:00:01", "02:00:00:00:00:02", "1", AirPlayDisplayConfig(800, 480),
++        microphone = true, microphoneOpus = false,
++    )
++
++    // Inspect what crosses the wire, including integer widths and nested dictionaries.
++    private fun info(config: AirPlayConfig) =
++        BplistCodec.decode(BplistCodec.encode(AirPlayInfoPlist.build(config))) as Map<*, *>
++
++    private fun Map<*, *>.rows(key: String) = (this[key] as List<*>).map { it as Map<*, *> }
++
++    @Test fun widerOfferOnlyChangesMusicAndKeepsTheExistingDefaultLatency() {
++        for (buffered in listOf(false, true)) {
++            val config = base.copy(mainBufferedAudio = buffered)
++            val old = info(config)
++            val next = info(config.copy(preferWirelessCarPlayMusic = true))
++            val musicTypes = if (buffered) listOf(102L, 103L) else listOf(102L)
++            fun music(row: Map<*, *>) = row["audioType"] == "media" &&
++                (row["type"] == 102L || row["type"] == 103L)
++            for (key in listOf("audioFormats", "audioLatencies")) {
++                assertEquals(old.rows(key).filterNot(::music), next.rows(key).filterNot(::music))
++                assertEquals(musicTypes, next.rows(key).filter(::music).map { it["type"] })
++                if (!buffered) assertFalse(next.rows(key).any { it["type"] == 103L })
++            }
++            assertTrue(next.rows("audioLatencies").any { it["type"] == 102L && it["audioType"] == "default" })
++            assertEquals(buffered, "mainBufferedInfo" in next)
++            assertEquals(old["features"], next["features"])
++            for (row in next.rows("audioFormats").filter(::music)) {
++                assertFalse("audioInputFormats" in row)
++                val mask = row["audioOutputFormats"] as Long
++                assertEquals(0xc00000L, mask)
++                for ((bit, rate) in listOf(0x400000L to 44_100, 0x800000L to 48_000)) {
++                    val format = AudioStreamCodec.fromFormatBits(mask and bit, (row["type"] as Long).toInt())
++                    assertEquals(AudioCodecKind.AAC_LC, format.codec)
++                    assertEquals(rate, format.sampleRate)
++                    assertEquals(2, format.channels)
++                }
++            }
++        }
++    }
++
++    @Test fun defaultOfferKeepsOneRateAndNoAdditionalLatencyRows() {
++        for ((rate, mask) in listOf(44_100 to 0x400000L, 48_000 to 0x800000L)) {
++            val old = info(base.copy(entertainmentSampleRate = rate, mainBufferedAudio = true))
++            for (type in listOf(102L, 103L)) {
++                assertEquals(mask, old.rows("audioFormats").single { it["type"] == type }["audioOutputFormats"])
++                assertFalse(old.rows("audioLatencies").any { it["type"] == type && it["audioType"] == "media" })
++            }
++        }
++    }
++
++    @Test fun disabledAudioOverridesBothOptions() {
++        val muted = base.copy(disableAudioOutput = true, mainBufferedAudio = true, preferWirelessCarPlayMusic = true)
++        val offer = info(muted)
++        assertFalse("audioFormats" in offer || "audioLatencies" in offer || "mainBufferedInfo" in offer)
++        assertEquals(AirPlayInfoPlist.features(base.copy(disableAudioOutput = true)), offer["features"])
++        assertFalse(MAIN_BUFFERED_FEATURE in setupEnabledFeatures(muted, listOf(MAIN_BUFFERED_FEATURE)))
++    }
++}
+--- a/DiPlay-engine/shared/src/test/java/com/shilapi/xcertplay/orchestration/R41MediaHandoffGateTest.kt
++++ b/DiPlay-engine/shared/src/test/java/com/shilapi/xcertplay/orchestration/R41MediaHandoffGateTest.kt
+@@ -5,9 +5,11 @@
+ import com.shilapi.xcertplay.iap2.session.Iap2Session
+ import com.shilapi.xcertplay.transport.BlockingDuplexByteStream
+ import com.shilapi.xcertplay.transport.Iap2IdentificationConfig
++import java.io.ByteArrayOutputStream
+ import java.io.Closeable
+ import java.net.Socket
+ import java.util.concurrent.CountDownLatch
++import java.util.concurrent.ExecutorService
+ import java.util.concurrent.TimeUnit
+ import java.util.concurrent.atomic.AtomicBoolean
+ import java.util.concurrent.atomic.AtomicInteger
+@@ -91,6 +93,103 @@
+         run.assertNoHandoff()
+     }
+ 
++    @Test fun nativeMusicWaitsForTheVisibleFrameEvenAfterWifiTakesOver() =
++        Run(isolate = false, preferMusic = true).use { run ->
++            run.activate()
++            run.reportMainAudio()
++            assertTrue(run.session.canReleaseMainAudioForCarPlay)
++            run.request()
++            run.ready()
++            run.assertCompleted(expectedIsolations = 0)
++            assertSame(run.session, run.musicOwner)
++            run.assertCommands()
++            run.render()
++            run.assertCommands("changeModes")
++        }
++
++    @Test fun inactiveProjectionAndLaterSourceChangesNeverTakeOverAudio() {
++        for (background in listOf(true, false)) {
++            Run(isolate = false, preferMusic = true).use { run ->
++                run.activate()
++                run.request()
++                run.ready()
++                run.assertCompleted(expectedIsolations = 0)
++                if (background) run.hide() else run.expire()
++                run.render()
++                run.reportMainAudio()
++                run.assertCommands()
++            }
++        }
++    }
++
++    @Test fun videoOnlyFallbackCannotOfferMusicUntilTheRealTunnelTakesOver() =
++        Run(isolate = false, preferMusic = true).use { run ->
++            run.activate()
++            run.reportMainAudio()
++            run.request()
++            run.fallback()
++            assertTrue(run.flag("wirelessHandoffFellBack").get())
++            run.ready(generation = run.generation - 1)
++            assertNull(run.musicOwner)
++            run.assertCommands()
++            run.ready()
++            run.assertCompleted(expectedIsolations = 0)
++            run.assertCommands("changeModes")
++        }
++
++    @Test fun currentSessionCanReportItsMainAudioAfterTheHandoffAndFirstFrame() =
++        Run(isolate = false, preferMusic = true).use { run ->
++            run.activate()
++            run.render()
++            run.request()
++            run.ready()
++            run.assertCompleted(expectedIsolations = 0)
++            run.assertCommands()
++            run.reportMainAudio()
++            run.assertCommands("changeModes")
++        }
++
++    @Test fun replacedSessionCannotOfferMusicOrPassItsRequestToTheNewSession() =
++        Run(isolate = false, preferMusic = true).use { run ->
++            run.activate()
++            run.request()
++            val replacement = run.activateReplacement()
++            run.render(replacement)
++            run.ready()
++            run.assertCompleted(expectedIsolations = 0)
++            run.reportMainAudio(run.session)
++            run.reportMainAudio(replacement)
++            run.assertCommands()
++        }
++
++    @Test fun tunnelLostBeforeTheFrameCannotOfferMusic() =
++        Run(isolate = false, preferMusic = true).use { run ->
++            run.activate()
++            run.reportMainAudio()
++            run.request()
++            run.ready()
++            run.assertCompleted(expectedIsolations = 0)
++            run.tunnel.close()
++            run.render()
++            run.assertCommands()
++        }
++
++    @Test fun optingOutOfNativeMusicStillCompletesTheTransportWithoutChangingModes() {
++        // The host passes preferMusic=false when the driver selects the car's Bluetooth player.
++        for ((prefer, muted) in listOf(false to false, true to true)) {
++            Run(isolate = false, preferMusic = prefer, disableAudio = muted).use { run ->
++                run.activate()
++                run.reportMainAudio()
++                run.render()
++                run.request()
++                run.ready()
++                run.assertCompleted(expectedIsolations = 0)
++                assertNull(run.musicOwner)
++                run.assertCommands()
++            }
++        }
++    }
++
+     /** No radio or socket traffic. Only the real controller's handoff worker closes the bootstrap. */
+     private class IdleStream : BlockingDuplexByteStream {
+         val closed = CountDownLatch(1)
+@@ -100,9 +199,14 @@
+         override fun close() = closed.countDown()
+     }
+ 
+-    private class Run(isolate: Boolean = true) : Closeable {
++    private class Run(
++        isolate: Boolean = true,
++        preferMusic: Boolean = false,
++        disableAudio: Boolean = false,
++    ) : Closeable {
+         private val app = RuntimeEnvironment.getApplication()
+-        private val config = AirPlayConfig("test", "test", "", "1", AirPlayDisplayConfig(800, 480))
++        private val config = AirPlayConfig("test", "test", "", "1", AirPlayDisplayConfig(800, 480),
++            preferWirelessCarPlayMusic = preferMusic, disableAudioOutput = disableAudio)
+         private val identity = AirPlayIdentity.generate()
+         private val media = object : AirPlayMediaHandler {}
+         private val controller = CarPlayController(
+@@ -117,6 +221,8 @@
+         private fun method(name: String, vararg arguments: Class<*>) =
+             controller.javaClass.getDeclaredMethod(name, *arguments).apply { isAccessible = true }
+         fun flag(name: String) = field(name).get(controller) as AtomicBoolean
++        val musicOwner get() = field("musicHandoffComplete").get(controller) as AirPlaySession?
++        private val events = ByteArrayOutputStream()
+ 
+         val generation = (field("wirelessGeneration").get(controller) as AtomicInteger).incrementAndGet()
+         val isolations = AtomicInteger()
+@@ -149,10 +255,41 @@
+             }
+         }
+ 
++        fun hide() { controller.musicProjectionVisible = false }
++        fun expire() {
++            field("musicHandoffAt").setLong(controller, android.os.SystemClock.elapsedRealtime() - 12_001L)
++        }
+         fun activate() = listener.onSessionActive(session)
+-        fun activateReplacement() {
+-            replacement = newSession().also { listener.onSessionActive(it) }
+-        }
++        fun activateReplacement() = newSession().also {
++            replacement = it
++            listener.onSessionActive(it)
++        }
++        fun render(target: AirPlaySession = session) = listener.onVideoFrameRendered(target)
++
++        fun reportMainAudio(target: AirPlaySession = session) {
++            val socket = object : Socket() { override fun getOutputStream() = events }
++            val cipher = ControlCipher(ByteArray(32), ByteArray(32))
++            for ((name, value) in listOf("eventSocket" to socket, "eventCipher" to cipher)) {
++                target.javaClass.getDeclaredField(name).apply { isAccessible = true }.set(target, value)
++            }
++            val resources = listOf(mapOf("resourceID" to 2, "entity" to 2))
++            val body = mapOf("type" to "modesChanged", "params" to mapOf("resources" to resources))
++            val request = RtspMessage.Request("POST", "/command", "RTSP/1.0", emptyMap(), BplistCodec.encode(body))
++            target.javaClass.getDeclaredMethod("handle", RtspMessage.Request::class.java)
++                .apply { isAccessible = true }.invoke(target, request)
++        }
++
++        fun assertCommands(vararg expected: String) {
++            // The handoff worker submits the command to the same queue as screen touches.
++            val executor = field("touchExecutor").get(controller) as ExecutorService
++            executor.submit {}.get(3, TimeUnit.SECONDS)
++            val decoded = ControlCipher(ByteArray(32), ByteArray(32)).decrypt(events.toByteArray())
++            assertTrue(decoded.rest.isEmpty())
++            val requests = RtspMessage.parseMessages(decoded.data)
++            assertTrue(requests.rest.isEmpty())
++            assertEquals(expected.toList(), requests.messages.map { (BplistCodec.decode(it.body) as Map<*, *>)["type"] })
++        }
++
+         fun request() = listener.onCommand(session, "disableBluetooth", emptyMap())
+         fun ready(generation: Int = this.generation, channel: Iap2Session = tunnel) {
+             method("onWirelessTunnelReady", Integer.TYPE, Iap2Session::class.java)
+--- a/src/scripts/patch_p57rc.py
++++ b/src/scripts/patch_p57rc.py
+@@ -73,10 +73,10 @@
+         '    <usb-device vendor-id="1452" />\n</resources>\n', encoding="utf-8",
+     )
+     config = resources / "apktool.yml"
+-    edit(config, lambda text: replace(text, "versionCode: 101", "versionCode: 112"))
+-    edit(config, lambda text: replace(text, "versionName: v1.1", "versionName: v1.1-R41"))
+-    root.set(ANDROID + "versionCode", "112")
+-    root.set(ANDROID + "versionName", "v1.1-R41")
++    edit(config, lambda text: replace(text, "versionCode: 101", "versionCode: 113"))
++    edit(config, lambda text: replace(text, "versionName: v1.1", "versionName: v1.1-R42"))
++    root.set(ANDROID + "versionCode", "113")
++    root.set(ANDROID + "versionName", "v1.1-R42")
+     tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+ 
+ 
+@@ -169,7 +169,7 @@
+         usb_filter, _ = parse_axml(archive.read(USB_RESOURCE))
+     manifest_attrs = attrs(manifest)
+     if (manifest_attrs["package"], manifest_attrs["versionCode"], manifest_attrs["versionName"]) != (
+-        "com.unifiedconnect.app", "112", "v1.1-R41",
++        "com.unifiedconnect.app", "113", "v1.1-R42",
+     ):
+         raise ValueError("patched APK has unexpected package or version fields")
+     permission = manifest_attrs["package"] + ".USB_PERMISSION_RESULT"
+--- a/src/scripts/update_r32_engine.py
++++ b/src/scripts/update_r32_engine.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Prepare an unsigned 112 test build only from the pinned signed 103 and matching engines."""
++"""Prepare an unsigned 113 test build only from the pinned signed 103 and matching engines."""
+ import argparse
+ import hashlib
+ import struct
+@@ -15,8 +15,8 @@
+ R32 = "780f596b05bf07e955315716aaeb4cfcbedfd4fced229ab650272110d2acaded"
+ R18 = "f2a67a4ef1298302c6a080773b66739b10291be2d949b7698c987af0a5f1a535"
+ MANIFEST = "AndroidManifest.xml"
+-VERSION_CODE = 112
+-VERSION_NAME = "v1.1-R41"
++VERSION_CODE = 113
++VERSION_NAME = "v1.1-R42"
+ 
+ 
+ def version_only(data):
+@@ -49,7 +49,7 @@
+                     updated["name"] = (offset, "v1.1-R32".encode("utf-16-le"), VERSION_NAME.encode("utf-16-le"))
+             break
+         pos += length
+-    # R32 -> R41 changes both decimal digits. Verify exact version-byte
++    # R32 -> R42 changes both decimal digits. Verify exact version-byte
+     # positions and their values rather than assuming two changed bytes.
+     if set(updated) != {"name", "code"}:
+         raise ValueError("missing original manifest version")
+@@ -85,7 +85,7 @@
+         root, _ = parse_axml(engine.read(MANIFEST))
+         attrs = {k: v for _, k, v, _ in root["attrs"]}
+         if (attrs["versionName"], attrs["versionCode"]) != (VERSION_NAME, str(VERSION_CODE)):
+-            raise ValueError("expected R41 release engine")
++            raise ValueError("expected R42 release engine")
+     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+         raw, aligned = Path(temp) / "raw.apk", Path(temp) / "aligned.apk"
+         with ZipFile(base) as original, ZipFile(raw, "w") as target:
+@@ -108,7 +108,7 @@
+                 if result.read(name) != (replace[name] if name in replace else original.read(name)):
+                     raise ValueError("mismatch: " + name)
+         aligned.rename(output)
+-        print("Verified", len(names) - 2, "unchanged entries. Unsigned R41 requires local R18 signing.")
++        print("Verified", len(names) - 2, "unchanged entries. Unsigned R42 requires local R18 signing.")
+ 
+ 
+ if __name__ == "__main__":

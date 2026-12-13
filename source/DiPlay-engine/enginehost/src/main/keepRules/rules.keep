@@ -1,0 +1,95 @@
+# P1/T2 PoC keep rules: keep the engine and its runtime deps intact but allow
+# R8 to rename and repackage them into a private namespace so they cannot clash
+# with the classes already shipped inside the CarMore shell dex.
+
+-keep class com.carmore.app.** { *; }
+
+-keep,allowobfuscation,allowrepackage class com.shilapi.xcertplay.** { *; }
+-keep,allowobfuscation,allowrepackage class org.bouncycastle.** { *; }
+-keep,allowobfuscation,allowrepackage class org.concentus.** { *; }
+-keep,allowobfuscation,allowrepackage class javax.jmdns.** { *; }
+-keep,allowobfuscation,allowrepackage class org.slf4j.** { *; }
+-keep,allowobfuscation,allowrepackage class org.conscrypt.** { *; }
+
+-repackageclasses 'com.carmore.shaded'
+-adaptclassstrings
+-dontwarn **
+
+# R8 otherwise obfuscates these classes to short names inside their original
+# packages (transport/a, transport/b, transport/c, network/a), which collide
+# with legacy CarMore classes that carry the same short names. Keep their
+# stable, unique names instead.
+-keep class com.shilapi.xcertplay.transport.CertificateMaterialGenerator { *; }
+-keep class com.shilapi.xcertplay.transport.Ch341I2cStreamEncoder { *; }
+-keep class com.shilapi.xcertplay.transport.Ch341I2cTransport { *; }
+-keep class com.shilapi.xcertplay.network.LegacyHotspotRadio { *; }
+-keep class com.shilapi.xcertplay.transport.Ch341UsbHost { *; }
+-keep class com.shilapi.xcertplay.transport.Ch341UsbSession { *; }
+-keep class com.shilapi.xcertplay.transport.I2cTransportException { *; }
+-keep class com.shilapi.xcertplay.network.LocalOnlyHotspotInterfacePolicy { *; }
+-keep class com.shilapi.xcertplay.network.LocalOnlyHotspotManager { *; }
+
+-keep class com.shilapi.xcertplay.transport.Iap2IdentificationClient { *; }
+
+-keep class com.shilapi.xcertplay.transport.Iap2IdentificationException { *; }
+
+-keep class com.shilapi.xcertplay.transport.Iap2UsbMuxHost { *; }
+
+-keep class com.shilapi.xcertplay.network.LocalOnlyHotspotRadioInfo { *; }
+
+-keep class com.shilapi.xcertplay.transport.Iap2UsbMuxTcpConnection { *; }
+
+-keep class com.shilapi.xcertplay.transport.Iap2UsbSession { *; }
+
+-keep class com.shilapi.xcertplay.transport.Iap2WiredControlClient { *; }
+
+-keep class com.shilapi.xcertplay.transport.Iap2WirelessControlClient { *; }
+
+-keep class com.shilapi.xcertplay.transport.Iap2WirelessControlClientKt { *; }
+
+-keep class com.shilapi.xcertplay.transport.IphoneUsbAdbGrant { *; }
+
+-keep class com.shilapi.xcertplay.transport.IphoneUsbException { *; }
+
+-keep class com.shilapi.xcertplay.transport.IphoneUsbHost { *; }
+
+-keep class com.shilapi.xcertplay.transport.LinuxI2cTransport { *; }
+
+# The native I2C bridge resolves this exception class by name in linux_i2c_jni.c
+# (FindClass). R8 must not rename or repackage it, or the JNI error mapping breaks.
+-keep class com.shilapi.xcertplay.transport.CarMoreLinuxI2cNativeException { *; }
+
+-keep class com.shilapi.xcertplay.transport.LockdownCarKitClient { *; }
+
+-keep class com.shilapi.xcertplay.transport.LockdownPairRecord { *; }
+
+-keep class com.shilapi.xcertplay.transport.LockdownPairRecordGenerator { *; }
+
+-keep class com.shilapi.xcertplay.transport.LockdownPairingClient { *; }
+
+-keep class com.shilapi.xcertplay.transport.LockdownPairingException { *; }
+
+-keep class com.shilapi.xcertplay.transport.LockdownPlistChannel { *; }
+
+-keep class com.shilapi.xcertplay.transport.LockdownPlistValue { *; }
+
+-keep class com.shilapi.xcertplay.transport.NativeLinuxI2cBridge { *; }
+
+-keep class com.shilapi.xcertplay.transport.NcmFunctionDiscovery { *; }
+
+-keep class com.shilapi.xcertplay.transport.NcmUsbBridge { *; }
+
+-keep class com.shilapi.xcertplay.transport.TlsDuplexChannel { *; }
+
+-keep class com.shilapi.xcertplay.transport.UsbConfigurationSelection { *; }
+
+-keep class com.shilapi.xcertplay.transport.UsbMuxFrameBuffer { *; }
+
+-keep class com.shilapi.xcertplay.transport.UsbPermissionActivityProbe { *; }
+
+-keep class com.shilapi.xcertplay.transport.UsbReadQueuePolicy { *; }
+
+-keep class com.shilapi.xcertplay.transport.WirelessControlDeadline { *; }
+
+# Declared by name in the merged car shell manifest.
+-keep class com.shilapi.xcertplay.telecom.PhoneAudioConnectionService { *; }

@@ -1,0 +1,1812 @@
+--- a/DiPlay-engine/enginehost/build.gradle.kts
++++ b/DiPlay-engine/enginehost/build.gradle.kts
+@@ -12,8 +12,8 @@
+         applicationId = "com.carmore.engine"
+         minSdk = 24
+         targetSdk = 28
+-        versionCode = 110
+-        versionName = "v1.1-R39"
++        versionCode = 111
++        versionName = "v1.1-R40"
+     }
+ 
+     buildTypes {
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/BluetoothMusic.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/BluetoothMusic.kt
+@@ -12,7 +12,7 @@
+ import android.os.Handler
+ import android.os.Looper
+ 
+-/** One explicit tap, never a global headset key, toggle or automatic retry. Main thread only. */
++/** One playback request, never a global headset key, toggle or automatic retry. Main thread only. */
+ internal class BluetoothPlayRequest {
+     private var used = false
+ 
+@@ -101,10 +101,15 @@
+             }.getOrNull() ?: return finish(Result.NO_SERVICE)
+             // The phone or session can change while binding the media service.
+             if (!isPhone()) return finish(Result.WRONG_PHONE)
+-            val sent = request.send(current(), true) {
++            if (!current()) return cancel()
++            try {
+                 beforePlay()
+-                controls.play()
++            } catch (_: RuntimeException) {
++                return finish(Result.FAILED)
+             }
++            // Releasing focus can coincide with a pause or the first CarPlay audio packet.
++            if (done || !current()) return cancel()
++            val sent = request.send(true, true) { controls.play() }
+             finish(if (sent) Result.SENT else Result.FAILED)
+         }
+     }
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/CarMusicTrigger.kt
+@@ -0,0 +1,72 @@
++package com.carmore.app
++
++/**
++ * Installed only for the opt-in wireless route. A playback transition is the only
++ * available signal from the phone, not a physical button event. Never replay a
++ * cached state on attach. The UI callback must only enqueue work; it can run on a
++ * media thread. Re-check the token at the last moment, after both service binds.
++ */
++internal class CarMusicTrigger {
++    private class Play(val startedAt: Long)
++
++    private var observer: ((Any?) -> Unit)? = null
++    private var phonePlaying = false
++    private var streaming = false
++    private var lastStop: Long? = null
++    private var suppressEchoUntil = 0L
++    private var pending: Play? = null
++
++    @Synchronized fun listen(listener: ((Any?) -> Unit)?) {
++        if (listener == null) pending = null
++        observer = listener
++    }
++
++    @Synchronized fun reset() {
++        invalidate()
++        observer = null
++        phonePlaying = false
++        streaming = false
++        lastStop = null
++        suppressEchoUntil = 0L
++    }
++
++    @Synchronized fun update(phone: Boolean, playing: Boolean, now: Long) {
++        if (!phone) {
++            streaming = playing
++            if (playing) invalidate()
++            return
++        }
++        if (phonePlaying == playing) return
++        phonePlaying = playing
++        if (!playing) {
++            lastStop = now
++            invalidate()
++            return
++        }
++        val notify = observer ?: return
++        if (streaming) return
++        // During route handoff iOS can publish a stop and a start just 7–14 ms apart.
++        if (lastStop?.let { now - it < 150L } == true) return
++        if (now < suppressEchoUntil) return
++        val token = Play(now)
++        pending = token
++        notify(token)
++    }
++
++    @Synchronized fun isCurrent(token: Any) = token === pending && phonePlaying && !streaming
++
++    @Synchronized fun finish(token: Any, sent: Boolean, now: Long) {
++        val play = pending ?: return
++        if (play !== token) return
++        pending = null
++        // A command may be echoed immediately. Cap that window from the original start
++        // so a slow Bluetooth bind cannot mask a new tap after a 1.3 s playback failure.
++        if (sent) suppressEchoUntil = minOf(now + 350L, play.startedAt + 750L)
++    }
++
++    private fun invalidate() {
++        if (pending == null) return
++        pending = null
++        observer?.invoke(null)
++    }
++}
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineHostActivity.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineHostActivity.kt
+@@ -297,46 +297,73 @@
+ 
+     override fun onBackPressed() {
+         if (manualDisconnect || destroyRequested || isFinishing) return
+-        val owner = controller
+-        val session = owner?.activeAirPlaySession()
+-        val bluetooth: (() -> Unit)? = if (activeTransport == CarPlayTransport.WIRELESS &&
+-            connectedSettings?.audioPlan(true)?.isolate == false && owner != null && session != null) {
+-            { playViaCar(owner, session) }
+-        } else null
+         showProjectionMenu(state == State.CONNECTED, ::manualDisconnectAndFinish, ::holdSessionAndFinish,
+-            { if (!isFinishing && !destroyRequested) fullscreen.restore() }, bluetooth)
++            { if (!isFinishing && !destroyRequested) fullscreen.restore() })
+     }
+ 
+     private var musicRequest: BluetoothMusic? = null
+     private var musicDiagnostics: PlaybackDiagnostics? = null
+-
+-    private fun playViaCar(owner: CarPlayController, session: AirPlaySession) {
++    private var musicTrigger: CarMusicTrigger? = null
++    private var resumedForMusic = false
++
++    private fun stopListeningForMusic() {
++        musicTrigger?.listen(null)
++        musicRequest?.cancel()
++    }
++
++    // Only subscribe after the live session has rendered in the foreground. Binding
++    // never reads or replays the phone's existing state on connection or return.
++    private fun listenForMusic() {
++        val trigger = musicTrigger ?: return
++        val owner = controller ?: return
++        val session = owner.activeAirPlaySession() ?: return
+         val id = attemptId
+-        fun current() = isCurrent(id) && !isFinishing && state == State.CONNECTED &&
+-            controller === owner && owner.activeAirPlaySession() === session
++        fun visible() = isCurrent(id) && !isFinishing && resumedForMusic && hasWindowFocus() &&
++            state == State.CONNECTED && activeTransport == CarPlayTransport.WIRELESS &&
++            controller === owner && wirelessProgress.rendered &&
++            wirelessSessions.ownsFrame(session, owner.activeAirPlaySession())
++        if (!visible()) return
++        trigger.listen { token ->
++            mainHandler.post {
++                if (musicTrigger !== trigger || !visible()) return@post
++                if (token == null) {
++                    musicRequest?.cancel()
++                } else if (trigger.isCurrent(token)) {
++                    playViaCar(owner, session, trigger, token, ::visible)
++                }
++            }
++        }
++    }
++
++    private fun playViaCar(owner: CarPlayController, session: AirPlaySession, trigger: CarMusicTrigger,
++                           token: Any, visible: () -> Boolean) {
++        fun current() = visible() && musicTrigger === trigger && trigger.isCurrent(token) &&
++            owner.nowPlayingSnapshot().playing
+         if (!current() || musicRequest != null) return
+         val app = applicationContext
+         val wasHolding = holdAudioFocus
+         val music = BluetoothMusic(app, ::current, { owner.matchesMusicPhone(session, it) }, {
+-            // Only give up the between-track reservation for this explicit request.
++            // Preserve the R39 handoff, including the standard mode's focus release.
+             if (wasHolding) {
+                 sink?.keepMediaFocus(false)
+                 holdAudioFocus = false
+             }
+         }) { result ->
+             musicRequest = null
++            val sent = result == BluetoothMusic.Result.SENT
++            trigger.finish(token, sent, SystemClock.elapsedRealtime())
+             CarPlayDiagnostics.event(app, "bluetooth_play result=$result")
+-            if (result != BluetoothMusic.Result.CANCELLED && current()) {
+-                if (wasHolding && !holdAudioFocus && result != BluetoothMusic.Result.SENT) {
++            if (!sent && visible()) {
++                if (wasHolding && !holdAudioFocus) {
+                     holdAudioFocus = true
+                     sink?.keepMediaFocus(true)
+                 }
+                 val message = when (result) {
+-                    BluetoothMusic.Result.SENT -> "已发一次播放请求。若仍暂停，请在原车「蓝牙音乐」里按播放。"
++                    BluetoothMusic.Result.CANCELLED -> null
+                     BluetoothMusic.Result.WRONG_PHONE -> "未能确认只连着这台 iPhone。请切到原车「蓝牙音乐」播放。"
+                     else -> "无法直接控制车机蓝牙。请先在原车「蓝牙音乐」里播放，再回 CarPlay。"
+                 }
+-                android.widget.Toast.makeText(app, message, android.widget.Toast.LENGTH_LONG).show()
++                if (message != null) android.widget.Toast.makeText(app, message, android.widget.Toast.LENGTH_LONG).show()
+             }
+         }
+         musicRequest = music
+@@ -349,15 +376,18 @@
+             mainHandler.post {
+                 if (isCurrent(id) && state == State.CONNECTED && hasWindowFocus() && !isFinishing &&
+                     CarPlayDiagnostics.bluetoothReceiverConnected(applicationContext)) {
+-                    android.widget.Toast.makeText(this, "音乐连续暂停。停车后按返回，点「用原车蓝牙播放」。",
+-                        android.widget.Toast.LENGTH_LONG).show()
++                    val hint = if (musicTrigger == null)
++                        "音乐连续暂停。停车后可在「设置 → 无线 CarPlay」开启「用原车蓝牙播放」。"
++                    else "音乐连续暂停。请在原车「蓝牙音乐」里按播放，再回 CarPlay。"
++                    android.widget.Toast.makeText(this, hint, android.widget.Toast.LENGTH_LONG).show()
+                 }
+             }
+         }
+     }
+ 
+     override fun onPause() {
+-        musicRequest?.cancel()
++        resumedForMusic = false
++        stopListeningForMusic()
+         super.onPause()
+     }
+ 
+@@ -383,15 +413,18 @@
+ 
+     override fun onResume() {
+         super.onResume()
++        resumedForMusic = true
+         if (manualDisconnect || backgroundHold || isFinishing) return
+         fullscreen.restore()
+         applyWirelessSetting()
++        listenForMusic()
+         if (hasAppleUsbDevice() && (activeTransport == CarPlayTransport.WIRELESS || usbWait != null))
+             onUsbAttached()
+     }
+ 
+     override fun onWindowFocusChanged(hasFocus: Boolean) {
+         super.onWindowFocusChanged(hasFocus)
++        if (hasFocus) listenForMusic() else stopListeningForMusic()
+         if (hasFocus && ::fullscreen.isInitialized && !isFinishing && !destroyRequested) {
+             fullscreen.restore()
+             retryWhenRadioReady()
+@@ -406,7 +439,12 @@
+ 
+     private fun applyWirelessSetting() {
+         if (manualDisconnect || destroyRequested) return
+-        if (WirelessCarPlaySettings.read(this).enabled) {
++        val updated = WirelessCarPlaySettings.read(this)
++        if (!updated.useCarBluetooth && musicTrigger != null) {
++            stopListeningForMusic()
++            musicTrigger = null
++        }
++        if (updated.enabled) {
+             if (usbWait != null && state != State.CONNECTED && state != State.STARTING && hasWindowFocus())
+                 beginConnection()
+             return
+@@ -741,7 +779,9 @@
+         val audio = settings.audioPlan(wireless)
+         connectedSettings = settings.takeIf { wireless }
+         holdAudioFocus = audio.holdFocus
+-        CarPlayDiagnostics.event(app, "audio route=${audio.choice?.name ?: "USB"} isolate=${audio.isolate}")
++        val trigger = if (audio.useCarBluetooth) CarMusicTrigger() else null
++        musicTrigger = trigger
++        CarPlayDiagnostics.event(app, "audio route=${audio.choice?.name ?: "USB"} isolate=${audio.isolate} car_bluetooth=${audio.useCarBluetooth}")
+         val runtimeConfig = CarPlayRuntimeConfig(
+             mfiTarget = target,
+             identification = Iap2IdentificationConfig(
+@@ -797,7 +837,9 @@
+                 runOnUiThread { if (isCurrent(id)) appendLog("audio: $message") }
+             },
+             onMediaAudioChanged = { playing ->
+-                playback.changed(false, playing, SystemClock.elapsedRealtime())
++                val now = SystemClock.elapsedRealtime()
++                trigger?.update(false, playing, now)
++                playback.changed(false, playing, now)
+             },
+         ).also { sink = it }
+         mediaSink.setVideoDiagnosticHandler(SCREEN_TYPE_MAIN) { message ->
+@@ -842,10 +884,13 @@
+         }
+         if (wireless && !audio.isolate) observeMusic(playback, id)
+         carPlay.playbackListener = { playing ->
+-            playback.changed(true, playing, SystemClock.elapsedRealtime())
++            val now = SystemClock.elapsedRealtime()
++            trigger?.update(true, playing, now)
++            playback.changed(true, playing, now)
+             if (wireless) CarPlayDiagnostics.sampleMusicLink(app, playing)
+         }
+         carPlay.playbackResetListener = {
++            trigger?.reset()
+             playback.changed(true, false, SystemClock.elapsedRealtime(), sessionEnded = true)
+         }
+         controller = carPlay
+@@ -1114,7 +1159,8 @@
+     }
+ 
+     private fun closeSessionOnly() {
+-        musicRequest?.cancel()
++        stopListeningForMusic()
++        musicTrigger = null
+         musicDiagnostics?.onRepeatedShortPause = null
+         musicDiagnostics = null
+         cancelTimers()
+@@ -1335,6 +1381,7 @@
+                             return@post
+                         }
+                         if (!wirelessSessions.activate(session, live)) return@post
++                        stopListeningForMusic()
+                         // A replacement requires its own first picture and deadline.
+                         if (wirelessProgress.rendered || wirelessProgress.stage == WirelessStage.VIDEO)
+                             wirelessProgress = WirelessProgress()
+@@ -1374,7 +1421,7 @@
+                         CarPlayDiagnostics.event(applicationContext, "wireless ignored_inactive_end")
+                         return@post
+                     }
+-                    musicRequest?.cancel()
++                    stopListeningForMusic()
+                     state = State.LINK_LOST
+                     sink?.keepMediaFocus(false)
+                     CarPlayDiagnostics.event(this@EngineHostActivity, "session ended transport=$activeTransport")
+@@ -1397,6 +1444,7 @@
+                                 !wirelessSessions.ownsFrame(session, controller?.activeAirPlaySession())) return@post
+                             wirelessFirstFrame = SystemClock.elapsedRealtime()
+                             wirelessProgress.firstFrame()
++                            listenForMusic()
+                             startupTimeout?.let { mainHandler.removeCallbacks(it) }
+                             startupTimeout = null
+                         }
+@@ -1466,6 +1514,8 @@
+         connectStartElapsed = SystemClock.elapsedRealtime()
+         val id = ++attemptId
+         val listener = createListener(id)
++        musicTrigger = heldMusicTrigger
++        heldMusicTrigger = null
+         heldMusic?.let { observeMusic(it, id) }
+         heldMusic = null
+         held.attachUi(listener) { status -> reportStatus(id, status) }
+@@ -1490,6 +1540,7 @@
+         startKeepAliveService()
+         if (!wireless || wirelessProgress.rendered) statusView.visibility = View.GONE
+         fullscreen.restore()
++        listenForMusic()
+         CarPlayDiagnostics.event(this, "hold resumed transport=$transport")
+         appendLog("adopted background session")
+         runOnUiThread { logView.visibility = TextView.GONE }
+@@ -1499,7 +1550,9 @@
+     private fun holdSessionAndFinish() {
+         if (manualDisconnect || backgroundHold || state != State.CONNECTED || controller == null) return
+         backgroundHold = true
+-        musicRequest?.cancel()
++        stopListeningForMusic()
++        heldMusicTrigger = musicTrigger
++        musicTrigger = null
+         musicDiagnostics?.onRepeatedShortPause = null
+         heldMusic = musicDiagnostics
+         musicDiagnostics = null
+@@ -1661,6 +1714,7 @@
+         private var heldTransport: CarPlayTransport? = null
+         private var heldAudioFocus = false
+         private var heldMusic: PlaybackDiagnostics? = null
++        private var heldMusicTrigger: CarMusicTrigger? = null
+         private var heldSettings: WirelessCarPlaySettings? = null
+         @Volatile private var appContextRef: Context? = null
+         private val holdHandlerInstance = Handler(Looper.getMainLooper())
+@@ -1735,6 +1789,7 @@
+             heldTransport = null
+             heldSettings = null
+             heldMusic = null
++            heldMusicTrigger = null
+             if (closing != null) {
+                 lastController = closing
+                 runCatching { closing.activeAirPlaySession()?.close() }
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/PairedPhones.kt
+@@ -0,0 +1,67 @@
++package com.carmore.app
++
++import android.Manifest
++import android.bluetooth.BluetoothClass
++import android.bluetooth.BluetoothManager
++import android.content.Context
++import android.content.pm.PackageManager
++import android.os.Build
++
++/** A fresh, read-only view of the phone choices. Reading it never starts discovery or requests access. */
++internal class PairedPhones private constructor(
++    val phones: List<Pair<String, String>>,
++    private val unavailable: String? = null,
++) {
++    val emptyHint: String = unavailable ?: if (phones.isEmpty()) "请先在车机蓝牙中配对 iPhone" else ""
++
++    fun selectedLabel(address: String?): String {
++        if (address == null) return "自动选择"
++        if (unavailable != null) return "已指定 · $unavailable"
++        return phones.firstOrNull { it.second.equals(address, ignoreCase = true) }?.first
++            ?: "未找到已选手机，请重新选择"
++    }
++
++    fun checkedIndex(address: String?, includeAuto: Boolean): Int {
++        if (address == null) return if (includeAuto) 0 else -1
++        val index = phones.indexOfFirst { it.second.equals(address, ignoreCase = true) }
++        return if (index >= 0 && includeAuto) index + 1 else index
++    }
++
++    companion object {
++        private const val NEED_PERMISSION = "请允许访问附近设备"
++
++        fun read(context: Context): PairedPhones {
++            try {
++                if (Build.VERSION.SDK_INT >= 31 &&
++                    context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
++                    return PairedPhones(emptyList(), NEED_PERMISSION)
++                val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
++                    ?: return PairedPhones(emptyList(), "车机蓝牙不可用")
++                if (!adapter.isEnabled) return PairedPhones(emptyList(), "请开启车机蓝牙")
++                val candidates = adapter.bondedDevices.orEmpty().mapNotNull { device ->
++                    val name = device.name.orEmpty().trim()
++                    if (name.contains("iPhone", ignoreCase = true) ||
++                        device.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.PHONE)
++                        (name.ifBlank { "已配对的手机" }) to device.address
++                    else null
++                }.sortedWith(compareBy({ it.first.lowercase() }, { it.second }))
++                val counts = candidates.groupingBy { it.first.lowercase() }.eachCount()
++                val used = mutableSetOf<String>()
++                return PairedPhones(candidates.map { (name, address) ->
++                    val key = name.lowercase()
++                    if (counts[key] == 1) name to address else {
++                        val label = "$name · ${address.takeLast(5)}"
++                        var unique = label
++                        var number = 2
++                        while (!used.add(unique.lowercase())) unique = "$label (${number++})"
++                        unique to address
++                    }
++                })
++            } catch (_: SecurityException) {
++                return PairedPhones(emptyList(), NEED_PERMISSION)
++            } catch (_: RuntimeException) {
++                return PairedPhones(emptyList(), "暂时无法读取已配对的手机")
++            }
++        }
++    }
++}
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/PhoneAudioPanel.kt
+@@ -0,0 +1,227 @@
++package com.carmore.app
++
++import android.content.Context
++import android.content.res.ColorStateList
++import android.graphics.Canvas
++import android.graphics.Color
++import android.graphics.Paint
++import android.graphics.Path
++import android.graphics.Typeface
++import android.graphics.drawable.GradientDrawable
++import android.graphics.drawable.RippleDrawable
++import android.graphics.drawable.shapes.OvalShape
++import android.graphics.drawable.ShapeDrawable
++import android.view.Gravity
++import android.view.View
++import android.view.ViewGroup.LayoutParams.MATCH_PARENT
++import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
++import android.widget.LinearLayout
++import android.widget.Switch
++import android.widget.TextView
++import kotlin.math.roundToInt
++
++/** Two independent groups. Keep the full text at large font scales and on small receivers. */
++internal class PhoneAudioPanel(
++    private val context: Context,
++    private val theme: WirelessSettingsActivity.Palette,
++    private val card: () -> LinearLayout,
++    selectPhone: () -> Unit,
++    toggleLaunch: () -> Unit,
++    pair: () -> Unit,
++    selectSound: () -> Unit,
++    toggleMusic: () -> Unit,
++    toggleIsolation: () -> Unit,
++) {
++    private fun dp(value: Int) = (value * context.resources.displayMetrics.density).roundToInt()
++    private fun tint(alpha: Int) = (theme.accent and 0xffffff) or (alpha shl 24)
++    val view = LinearLayout(context).apply {
++        contentDescription = "手机连接与音乐设置"
++        isBaselineAligned = false
++        val config = resources.configuration
++        orientation = if (config.screenWidthDp >= 760 && config.screenWidthDp >= 620 * config.fontScale)
++            LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
++    }
++
++    private val phone = Row("首选 iPhone", false, selectPhone)
++    private val launch = Row("首页蓝牙自动连接", true, toggleLaunch)
++    private val pairing = Row("系统蓝牙配对", false, pair, highlight = false)
++    private val sound = Row("声音输出", false, selectSound)
++    private val music = Row("用原车蓝牙播放", true, toggleMusic)
++    private val isolation = Row("隔离车机蓝牙媒体", true, toggleIsolation)
++
++    init {
++        addCard("iPhone 与车机蓝牙", Icon.PHONE, listOf(phone, launch, pairing))
++        addCard("音乐播放", Icon.MUSIC, listOf(sound, music, isolation))
++    }
++
++    fun render(settings: WirelessCarPlaySettings, selectedName: String) {
++        phone.display(selectedName)
++        launch.display(when {
++            !settings.enabled -> "请先启用无线 CarPlay"
++            settings.preferredPhone == null -> "开启时先选择一台 iPhone"
++            else -> "首选手机连上蓝牙后进入 CarPlay"
++        }, settings.launchOnBluetooth && settings.preferredPhone != null && settings.enabled, settings.enabled)
++        pairing.display("前往车机系统添加或管理手机")
++        sound.display(when (settings.sound) {
++            WirelessSound.BLUETOOTH -> "仅蓝牙（试用）"
++            else -> settings.sound.title
++        })
++        music.display("iPhone 选原车蓝牙，点播放才接手。下次连接生效。", settings.useCarBluetooth)
++        val blocked = settings.useCarBluetooth || settings.sound == WirelessSound.BLUETOOTH
++        isolation.display(when {
++            settings.useCarBluetooth -> "使用原车蓝牙播放时暂停隔离"
++            blocked -> "仅蓝牙模式需要保留蓝牙音乐"
++            else -> "尝试断开蓝牙音乐，保留蓝牙通话"
++        }, !blocked && settings.isolateBluetoothMedia, !blocked)
++    }
++
++    private fun addCard(title: String, icon: Icon, rows: List<Row>) {
++        val box = card()
++        box.setPadding(dp(16), dp(14), dp(16), dp(6))
++        val heading = LinearLayout(context).apply {
++            gravity = Gravity.CENTER_VERTICAL
++            setPadding(0, 0, 0, dp(6))
++            addView(Symbol(icon).apply {
++                background = GradientDrawable().apply {
++                    setColor(tint(30))
++                    cornerRadius = dp(10).toFloat()
++                }
++            }, dp(34), dp(34))
++            addView(TextView(context).apply {
++                text = title
++                textSize = 17f
++                setTextColor(theme.text)
++                setTypeface(typeface, Typeface.BOLD)
++                setPaddingRelative(dp(10), 0, 0, 0)
++            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++        }
++        box.addView(heading)
++        rows.forEachIndexed { index, row ->
++            if (index > 0) box.addView(View(context).apply { setBackgroundColor(theme.outline); alpha = 0.48f }, MATCH_PARENT, 1)
++            box.addView(row)
++        }
++        val params = if (view.orientation == LinearLayout.HORIZONTAL) {
++            LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply {
++                if (view.childCount > 0) marginStart = dp(12)
++            }
++        } else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
++        params.bottomMargin = dp(12)
++        view.addView(box, params)
++    }
++
++    private inner class Row(title: String, toggle: Boolean, val action: () -> Unit, highlight: Boolean = !toggle) : LinearLayout(this@PhoneAudioPanel.context) {
++        private val label = TextView(context).apply {
++            text = title
++            textSize = 16f
++            setTextColor(theme.text)
++            setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
++            setOnClickListener { if (this@Row.isEnabled) action() }
++        }
++        private val summary = TextView(context).apply {
++            textSize = 13f
++            setTextColor(if (highlight) theme.accent else theme.secondary)
++            setPadding(0, dp(3), 0, 0)
++        }
++        private var saved = false
++        private val control = if (toggle) Switch(context).apply {
++            contentDescription = title
++            val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
++            showText = false
++            // AOSP Switch uses optical insets for the scroll range. Draw the
++            // thumb inside its slot so both ends keep the same visible margin.
++            val heightDp = 26
++            val diameter = dp(heightDp)
++            trackDrawable = GradientDrawable().apply {
++                setSize(diameter * 2, diameter)
++                cornerRadius = diameter / 2f
++                setColor(Color.WHITE)
++            }
++            thumbDrawable = ShapeDrawable(object : OvalShape() {
++                override fun draw(canvas: Canvas, paint: Paint) {
++                    canvas.drawCircle(width / 2f, height / 2f, minOf(width, height) / 2f - dp(3), paint)
++                }
++            }).apply {
++                intrinsicHeight = diameter
++                intrinsicWidth = diameter
++                paint.color = Color.WHITE
++            }
++            thumbTintList = ColorStateList.valueOf(Color.WHITE)
++            val off = if (SettingsTheme.isDark(context)) 0xFF54647B.toInt() else 0xFF97A8BE.toInt()
++            trackTintList = ColorStateList(states, intArrayOf(theme.accent, off))
++            switchMinWidth = diameter * 2
++            minimumHeight = dp(48)
++            // Confirmation dialogs and failed writes must leave the saved state visible.
++            setOnCheckedChangeListener { _, checked ->
++                if (checked != saved) {
++                    isChecked = saved
++                    action()
++                }
++            }
++        } else null
++
++        init {
++            orientation = HORIZONTAL
++            gravity = Gravity.CENTER_VERTICAL
++            minimumHeight = dp(66)
++            setPadding(0, dp(10), 0, dp(10))
++            background = RippleDrawable(ColorStateList.valueOf(tint(26)), null,
++                GradientDrawable().apply { setColor(Color.WHITE); cornerRadius = dp(10).toFloat() })
++            addView(LinearLayout(context).apply {
++                orientation = VERTICAL
++                setPaddingRelative(0, 0, dp(8), 0)
++                addView(label)
++                addView(summary)
++            }, LayoutParams(0, WRAP_CONTENT, 1f))
++            if (control != null) addView(control) else addView(Symbol(Icon.NEXT), dp(22), dp(22))
++            setOnClickListener { if (isEnabled) action() }
++        }
++
++        fun display(detail: String, checked: Boolean = false, enabled: Boolean = true) {
++            summary.text = detail
++            isEnabled = enabled
++            label.isEnabled = enabled
++            label.setTextColor(if (enabled) theme.text else theme.secondary)
++            saved = checked
++            control?.let {
++                it.isChecked = checked
++                it.isEnabled = enabled
++                it.alpha = if (enabled) 1f else 0.5f
++            }
++        }
++    }
++
++    private enum class Icon { PHONE, MUSIC, NEXT }
++
++    private inner class Symbol(val icon: Icon) : View(this@PhoneAudioPanel.context) {
++        private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = if (icon == Icon.NEXT) theme.secondary else theme.accent
++            style = Paint.Style.STROKE
++            strokeCap = Paint.Cap.ROUND
++            strokeJoin = Paint.Join.ROUND
++            strokeWidth = 1.9f
++        }
++        private val chevron = Path().apply { moveTo(9f, 6f); lineTo(15f, 12f); lineTo(9f, 18f) }
++        override fun onDraw(canvas: Canvas) {
++            val save = canvas.save()
++            val scale = width / if (icon == Icon.NEXT) 24f else 34f
++            canvas.translate(width / 2f, height / 2f)
++            canvas.scale(if (icon == Icon.NEXT && layoutDirection == LAYOUT_DIRECTION_RTL) -scale else scale, scale)
++            canvas.translate(-12f, -12f)
++            when (icon) {
++                Icon.PHONE -> {
++                    canvas.drawRoundRect(5.5f, 2f, 18.5f, 22f, 3f, 3f, pen)
++                    canvas.drawLine(10f, 18.8f, 14f, 18.8f, pen)
++                }
++                Icon.MUSIC -> {
++                    canvas.drawLine(8f, 17.5f, 8f, 6f, pen)
++                    canvas.drawLine(8f, 6f, 20f, 3f, pen)
++                    canvas.drawLine(20f, 3f, 20f, 14.5f, pen)
++                    canvas.drawOval(2f, 15f, 8f, 20.5f, pen)
++                    canvas.drawOval(14f, 12f, 20f, 17.5f, pen)
++                }
++                Icon.NEXT -> canvas.drawPath(chevron, pen)
++            }
++            canvas.restoreToCount(save)
++        }
++    }
++}
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/ProjectionMenu.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/ProjectionMenu.kt
+@@ -2,15 +2,12 @@
+ 
+ import android.app.Activity
+ import android.app.AlertDialog
+-import android.widget.Button
+ 
+-/** The optional music action has its own row so the existing three choices remain available. */
+ internal fun Activity.showProjectionMenu(
+     connected: Boolean,
+     disconnect: () -> Unit,
+     hold: () -> Unit,
+     dismissed: () -> Unit,
+-    bluetooth: (() -> Unit)?,
+ ): AlertDialog {
+     val builder = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+         .setMessage("彻底断开 CarPlay 并停止自动重连？")
+@@ -21,18 +18,5 @@
+         builder.setMessage("选择后台保持，或彻底断开 CarPlay 并停止自动重连。")
+             .setPositiveButton("后台保持") { _, _ -> hold() }
+     }
+-    val dialog = builder.create()
+-    if (connected && bluetooth != null) {
+-        dialog.setView(Button(dialog.context).apply {
+-            text = "用原车蓝牙播放"
+-            setOnClickListener {
+-                if (!dialog.isShowing || !isEnabled) return@setOnClickListener
+-                isEnabled = false
+-                dialog.dismiss()
+-                bluetooth()
+-            }
+-        })
+-    }
+-    dialog.show()
+-    return dialog
++    return builder.show()
+ }
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/TutorialActivity.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/TutorialActivity.kt
+@@ -55,8 +55,8 @@
+         )))
+         content.addView(space(12))
+         content.addView(section("无线 CarPlay · 播放后马上暂停", theme, listOf(
+-            "1. 停车后查看 iPhone 的声音输出。若选的是原车蓝牙名，请在原车「蓝牙音乐」里按播放，等进度条走起来再回 CarPlay。",
+-            "2. 也可在投屏中按返回，点「用原车蓝牙播放」。仅在蓝牙媒体未隔离时显示。若车机不支持，请手动切换音源。",
++            "1. 停车后，在「设置 → 无线 CarPlay」打开「用原车蓝牙播放」，重新连接。iPhone 的声音输出选择原车蓝牙名。",
++            "2. 等投屏画面出现再点播放。如仍然暂停，请先在原车「蓝牙音乐」里播放，再回 CarPlay。",
+         )))
+         content.addView(space(12))
+         content.addView(section("CarLife（安卓手机）", theme, listOf(
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/WirelessCarPlaySettings.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/WirelessCarPlaySettings.kt
+@@ -24,6 +24,7 @@
+     val isolateBluetoothMedia: Boolean = false,
+     val launchOnBluetooth: Boolean = false,
+     val sound: WirelessSound = WirelessSound.ENHANCED,
++    val useCarBluetooth: Boolean = false,
+ ) {
+     fun save(context: Context) {
+         val encoded = JSONObject()
+@@ -32,6 +33,7 @@
+             .put("auto_hotspot", autoHotspot)
+             .put("isolate_media", isolateBluetoothMedia)
+             .put("sound", sound.name)
++            .put("use_car_bluetooth", useCarBluetooth)
+             .put("launch_on_bluetooth", launchOnBluetooth)
+         manualHotspot?.let {
+             encoded.put("ssid", it.ssid)
+@@ -85,6 +87,7 @@
+                     isolateBluetoothMedia = values.optBoolean("isolate_media"),
+                     sound = WirelessSound.entries.firstOrNull { it.name == values.optString("sound") }
+                         ?: WirelessSound.ENHANCED,
++                    useCarBluetooth = values.optBoolean("use_car_bluetooth"),
+                     launchOnBluetooth = values.optBoolean("launch_on_bluetooth"),
+                 )
+             } catch (_: JSONException) {
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/WirelessSettingsActivity.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/WirelessSettingsActivity.kt
+@@ -3,8 +3,6 @@
+ import android.Manifest
+ import android.app.Activity
+ import android.app.AlertDialog
+-import android.bluetooth.BluetoothClass
+-import android.bluetooth.BluetoothManager
+ import android.content.Intent
+ import android.content.pm.PackageManager
+ import android.graphics.Typeface
+@@ -47,10 +45,7 @@
+     private lateinit var hotspotCard: LinearLayout
+     private lateinit var autoHotspotRow: TextView
+     private lateinit var manualHotspotRow: TextView
+-    private lateinit var phoneRow: TextView
+-    private lateinit var soundRow: TextView
+-    private lateinit var audioRow: TextView
+-    private lateinit var launchRow: TextView
++    private lateinit var phoneAudio: PhoneAudioPanel
+     private lateinit var selection: WirelessCarPlaySettings
+     private val probeExecutor = Executors.newSingleThreadExecutor()
+     private var probe: Future<*>? = null
+@@ -144,50 +139,21 @@
+             .apply { text = "打开系统热点设置" })
+         content.addView(hotspotCard)
+ 
+-        val phoneCard = card()
+-        phoneCard.addView(sectionTitle("iPhone 与车机蓝牙"))
+-        phoneRow = action { choosePhone() }
+-        phoneCard.addView(phoneRow)
+-        launchRow = action {
+-            when {
+-                selection.launchOnBluetooth -> applySelection(selection.copy(launchOnBluetooth = false))
+-                selection.preferredPhone == null -> choosePhone(forAutoLaunch = true)
+-                else -> confirmBluetoothLaunch(selection.preferredPhone!!)
+-            }
+-        }
+-        phoneCard.addView(launchRow)
+-        phoneCard.addView(action { openSettings(Settings.ACTION_BLUETOOTH_SETTINGS) }
+-            .apply { text = "打开系统蓝牙配对" })
+-        soundRow = action {
+-            val modes = WirelessSound.entries
+-            AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
+-                .setTitle("声音输出 · 下次进入投屏生效")
+-                .setSingleChoiceItems(modes.map { it.title }.toTypedArray(), selection.sound.ordinal) { dialog, index ->
+-                    if (applySelection(selection.copy(sound = modes[index]))) dialog.dismiss()
+-                }
+-                .setNegativeButton("取消", null)
+-                .show()
+-        }
+-        phoneCard.addView(soundRow)
+-        phoneCard.addView(TextView(this).apply {
+-            text = "iPhone 输出选了原车蓝牙时，请在原车「蓝牙音乐」里播放。也可在投屏时按返回，点「用原车蓝牙播放」。导航和通话也可能走蓝牙。"
+-            textSize = 13f
+-            setTextColor(theme.secondary)
+-            setPadding(dp(6), dp(4), dp(6), dp(8))
++        phoneAudio = PhoneAudioPanel(this, theme, ::card,
++            selectPhone = { choosePhone() },
++            toggleLaunch = ::toggleBluetoothLaunch,
++            pair = { openSettings(Settings.ACTION_BLUETOOTH_SETTINGS) },
++            selectSound = ::chooseSound,
++            toggleMusic = { applySelection(selection.copy(useCarBluetooth = !selection.useCarBluetooth)) },
++            toggleIsolation = ::toggleIsolation,
++        )
++        content.addView(phoneAudio.view)
++        content.addView(action { confirmPairingReset() }.apply {
++            text = "清除 CarPlay 配对记录…"
++            gravity = Gravity.CENTER
++            textSize = 14f
++            setTextColor(if (SettingsTheme.isDark(this@WirelessSettingsActivity)) 0xFFFFA69A.toInt() else 0xFFAC3934.toInt())
+         })
+-        audioRow = action {
+-            val next = selection.copy(isolateBluetoothMedia = !selection.isolateBluetoothMedia)
+-            if (!next.isolateBluetoothMedia) applySelection(next) else
+-                AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
+-                    .setTitle("隔离车机蓝牙媒体")
+-                    .setMessage("连接无线 CarPlay 后，只尝试暂停该 iPhone 的车机蓝牙媒体链路，并在断开时尝试恢复。车机通话蓝牙仍由系统管理。效果取决于车机固件，下次连接生效。")
+-                    .setPositiveButton("启用") { _, _ -> applySelection(next) }
+-                    .setNegativeButton("取消", null)
+-                    .show()
+-        }
+-        phoneCard.addView(audioRow)
+-        phoneCard.addView(action { confirmPairingReset() }.apply { text = "清除 CarPlay 配对记录…" })
+-        content.addView(phoneCard)
+ 
+         content.addView(TextView(this).apply {
+             text = "切换可能断开原有无线网络，请先断开投屏。车机重启后，打开 CarMore 即可恢复所选方式。"
+@@ -312,22 +278,8 @@
+         }
+         manualHotspotRow.text = if (selection.manualHotspot == null) "手动热点配置…"
+             else "手动热点配置 · 已设置"
+-        phoneRow.text = if (selection.preferredPhone == null) "首选 iPhone · 自动选择"
+-            else "首选 iPhone · 已指定"
+-        launchRow.visibility = if (selection.enabled) View.VISIBLE else View.GONE
+-        launchRow.text = "首页蓝牙自动连接 · " + when {
+-            selection.preferredPhone == null -> "点此选手机并开启"
+-            selection.launchOnBluetooth -> "已开启"
+-            else -> "已关闭"
+-        }
+-        soundRow.text = "声音输出 · ${selection.sound.title}"
+-        audioRow.isEnabled = selection.sound != WirelessSound.BLUETOOTH
+-        audioRow.alpha = if (audioRow.isEnabled) 1f else 0.55f
+-        audioRow.text = when {
+-            !audioRow.isEnabled -> "隔离车机蓝牙媒体 · 暂停使用"
+-            selection.isolateBluetoothMedia -> "隔离车机蓝牙媒体 · 已开启"
+-            else -> "隔离车机蓝牙媒体 · 已关闭"
+-        }
++        val selected = selection.preferredPhone?.let { PairedPhones.read(this).selectedLabel(it) }
++        phoneAudio.render(selection, selected ?: "自动选择")
+         detected.setOnClickListener(null)
+         detected.isClickable = false
+         if (manualAction) detected.setOnClickListener {
+@@ -443,6 +395,64 @@
+         }
+     }
+ 
++    private fun toggleBluetoothLaunch() {
++        if (!selection.enabled) return
++        if (selection.launchOnBluetooth) {
++            applySelection(selection.copy(launchOnBluetooth = false))
++            return
++        }
++        val phone = selection.preferredPhone
++        if (phone == null || PairedPhones.read(this).checkedIndex(phone, includeAuto = false) < 0)
++            choosePhone(forAutoLaunch = true)
++        else confirmBluetoothLaunch(phone)
++    }
++
++    private fun chooseSound() {
++        val modes = WirelessSound.entries
++        val labels = modes.map {
++            when (it) {
++                WirelessSound.ENHANCED -> "CarPlay 增强\n支持音乐缓冲，播放时再接管声音"
++                WirelessSound.STANDARD -> "CarPlay 标准\n连接时先为音乐保留播放权"
++                WirelessSound.BLUETOOTH -> "仅蓝牙（试用）\n关闭 CarPlay 声音输出，导航和通话也可能受影响"
++            }
++        }
++        val dialog = AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
++        val choices = object : ArrayAdapter<String>(dialog.context, android.R.layout.select_dialog_singlechoice, labels) {
++            override fun getView(position: Int, convert: View?, parent: ViewGroup): View {
++                val row = super.getView(position, convert, parent) as TextView
++                val choice = labels[position]
++                val split = choice.indexOf('\n')
++                row.setSingleLine(false)
++                row.textSize = 16f
++                row.setPaddingRelative(row.paddingStart, dp(10), row.paddingEnd, dp(10))
++                row.text = android.text.SpannableString(choice).apply {
++                    setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, split, 0)
++                    setSpan(android.text.style.RelativeSizeSpan(0.82f), split + 1, length, 0)
++                }
++                return row
++            }
++        }
++        dialog.setTitle("声音输出 · 下次连接生效")
++            .setSingleChoiceItems(choices, selection.sound.ordinal) { shown, index ->
++                if (modes[index] == selection.sound || applySelection(selection.copy(sound = modes[index])))
++                    shown.dismiss()
++            }
++            .setNegativeButton("取消", null)
++            .show()
++    }
++
++    private fun toggleIsolation() {
++        if (selection.useCarBluetooth || selection.sound == WirelessSound.BLUETOOTH) return
++        val next = selection.copy(isolateBluetoothMedia = !selection.isolateBluetoothMedia)
++        if (!next.isolateBluetoothMedia) applySelection(next) else
++            AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
++                .setTitle("隔离车机蓝牙媒体")
++                .setMessage("下次连接无线 CarPlay 时，尝试暂停这台 iPhone 的蓝牙音乐连接。断开投屏后尝试恢复，蓝牙通话仍由车机管理。")
++                .setPositiveButton("启用") { _, _ -> applySelection(next) }
++                .setNegativeButton("取消", null)
++                .show()
++    }
++
+     private fun confirmBluetoothLaunch(phone: String) {
+         AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
+             .setTitle("蓝牙连上后自动进入 CarPlay")
+@@ -460,37 +470,34 @@
+                 if (forAutoLaunch) REQUEST_AUTO_PHONE else REQUEST_BLUETOOTH)
+             return
+         }
+-        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+-        val devices = runCatching {
+-            adapter?.bondedDevices.orEmpty().mapNotNull { device ->
+-                val name = device.name.orEmpty()
+-                if (name.contains("iPhone", true) || device.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.PHONE) {
+-                    (name.ifBlank { "已配对的手机" }) to device.address
+-                } else null
+-            }.sortedBy { it.first.lowercase() }
+-        }.getOrDefault(emptyList())
++        val paired = PairedPhones.read(this)
++        val devices = paired.phones
++        val wasAuto = selection.launchOnBluetooth
+         val options = if (forAutoLaunch) emptyList() else listOf("自动选择")
+-        val items = (options + devices.map { (name, address) ->
+-            "$name · ${address.takeLast(5)}"
+-        }).toTypedArray()
+-        val checked = devices.indexOfFirst { it.second == selection.preferredPhone } + options.size
+-        AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
++        val items = (options + devices.map { it.first }).toTypedArray()
++        val checked = paired.checkedIndex(selection.preferredPhone, includeAuto = !forAutoLaunch)
++        val builder = AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
+             .setTitle(when {
+-                forAutoLaunch && devices.isEmpty() -> "请先在系统蓝牙中配对 iPhone"
++                devices.isEmpty() -> paired.emptyHint
+                 forAutoLaunch -> "选择要自动连接的 iPhone"
+-                else -> "选择已配对的 iPhone"
++                else -> "首选 iPhone"
+             })
+-            .setSingleChoiceItems(items, checked) { dialog, index ->
++            .setNeutralButton("系统蓝牙配对") { _, _ -> openSettings(Settings.ACTION_BLUETOOTH_SETTINGS) }
++            .setNegativeButton("取消", null)
++        if (items.isNotEmpty()) {
++            builder.setSingleChoiceItems(items, checked) { dialog, index ->
+                 val phone = devices.getOrNull(index - options.size)?.second
+                 if (forAutoLaunch && phone != null) {
+                     dialog.dismiss()
+                     confirmBluetoothLaunch(phone)
+                 } else if (applySelection(selection.copy(preferredPhone = phone,
+-                        launchOnBluetooth = phone != null && selection.launchOnBluetooth))) dialog.dismiss()
+-            }
+-            .setNeutralButton("系统蓝牙配对") { _, _ -> openSettings(Settings.ACTION_BLUETOOTH_SETTINGS) }
+-            .setNegativeButton("取消", null)
+-            .show()
++                        launchOnBluetooth = phone != null && selection.launchOnBluetooth))) {
++                    dialog.dismiss()
++                    if (phone == null && wasAuto) Toast.makeText(this, "已关闭指定手机的自动连接", Toast.LENGTH_SHORT).show()
++                }
++            }
++        }
++        builder.show()
+     }
+ 
+     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+@@ -584,5 +591,5 @@
+         const val REQUEST_MODE_PERMISSION = 83
+     }
+ 
+-    private data class Palette(val background: Int, val surface: Int, val accent: Int, val text: Int, val secondary: Int, val outline: Int)
++    internal data class Palette(val background: Int, val surface: Int, val accent: Int, val text: Int, val secondary: Int, val outline: Int)
+ }
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/WirelessSound.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/WirelessSound.kt
+@@ -13,7 +13,11 @@
+ }
+ 
+ /** Null is wired, which has no wireless audio overrides. The saved isolation preference is preserved. */
+-internal data class AudioPlan(val choice: WirelessSound?, val isolate: Boolean) {
++internal data class AudioPlan(
++    val choice: WirelessSound?,
++    val isolate: Boolean,
++    val useCarBluetooth: Boolean = false,
++) {
+     val focus = choice != null && choice != WirelessSound.BLUETOOTH
+     val holdFocus = choice == WirelessSound.STANDARD
+     fun applyTo(config: AirPlayConfig) = when (choice) {
+@@ -24,7 +28,11 @@
+ }
+ 
+ internal fun WirelessCarPlaySettings.audioPlan(wireless: Boolean) =
+-    AudioPlan(sound.takeIf { wireless }, wireless && sound != WirelessSound.BLUETOOTH && isolateBluetoothMedia)
++    AudioPlan(
++        choice = sound.takeIf { wireless },
++        isolate = wireless && sound != WirelessSound.BLUETOOTH && isolateBluetoothMedia && !useCarBluetooth,
++        useCarBluetooth = wireless && useCarBluetooth,
++    )
+ 
+ /** Keep the shared media engine in charge of ports, keys, session ownership and teardown. */
+ internal class CarMoreAudioHandler(
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R33BluetoothTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R33BluetoothTest.kt
+@@ -2,9 +2,9 @@
+ 
+ import android.app.Activity
+ import android.app.AlertDialog
+-import android.widget.TextView
++import android.view.View
++import android.widget.Switch
+ import org.robolectric.shadows.ShadowAlertDialog
+-import org.robolectric.util.ReflectionHelpers
+ import android.bluetooth.BluetoothAdapter
+ import android.bluetooth.BluetoothDevice
+ import android.bluetooth.BluetoothProfile
+@@ -86,7 +86,10 @@
+         val initial = WirelessCarPlaySettings(enabled = true, useWifiDirect = true)
+         initial.save(home)
+         val settings = Robolectric.buildActivity(WirelessSettingsActivity::class.java).setup()
+-        val launch = ReflectionHelpers.getField<TextView>(settings.get(), "launchRow")
++        val matches = arrayListOf<View>()
++        settings.get().findViewById<View>(android.R.id.content).findViewsWithText(
++            matches, "首页蓝牙自动连接", View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
++        val launch = matches.filterIsInstance<Switch>().single()
+         fun select() {
+             launch.performClick()
+             val list = ShadowAlertDialog.getLatestAlertDialog().listView
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R34MenuTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R34MenuTest.kt
+@@ -39,25 +39,37 @@
+         res.updateConfiguration(Configuration(restore).apply { fontScale = scale }, res.displayMetrics)
+         val controller = Robolectric.buildActivity(android.app.Activity::class.java).setup()
+         val activity = controller.get()
++        val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
++        fun checkChoices(connected: Boolean, expected: List<String>, screenshot: String) {
++            for ((index, choice) in expected.withIndex()) {
++                val actions = mutableListOf<String>()
++                var dismissals = 0
++                val dialog = activity.showProjectionMenu(connected,
++                    disconnect = { actions.add("彻底断开") },
++                    hold = { actions.add("后台保持") },
++                    dismissed = { dismissals++ })
++                main.idle()
++                val root = dialog.window!!.decorView
++                val views = children(root)
++                assertFalse(views.filterIsInstance<TextView>().any { it.text.contains("用原车蓝牙播放") })
++                val buttons = views.filterIsInstance<android.widget.Button>().filter { it.isShown }
++                assertEquals(expected.sorted(), buttons.map { it.text.toString() }.sorted())
++                if (index == 0) {
++                    capture(root, minOf(widthDp, 540) * density, screenshot)
++                    assertTrue(root.height in 1..(600 * density))
++                }
++                val button = buttons.single { it.text.toString() == choice }
++                assertTrue(button.isEnabled && button.isClickable)
++                assertTrue(button.performClick())
++                main.idle()
++                assertFalse(dialog.isShowing)
++                assertEquals(1, dismissals)
++                assertEquals(if (choice == "取消") emptyList() else listOf(choice), actions)
++            }
++        }
+         try {
+-            var plays = 0
+-            val dialog = activity.showProjectionMenu(true, { fail("disconnect") }, { fail("hold") }, {}, { plays++ })
+-            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+-            val root = dialog.window!!.decorView
+-            val buttons = children(root).filterIsInstance<android.widget.Button>().filter { it.isShown }
+-            assertEquals(setOf("用原车蓝牙播放", "取消", "彻底断开", "后台保持"), buttons.map { it.text.toString() }.toSet())
+-            val width = minOf(widthDp, 540) * density
+-            capture(root, width, "projection-$widthDp")
+-            assertTrue(root.height in 1..(600 * density))
+-            val play = buttons.single { it.text == "用原车蓝牙播放" }
+-            assertEquals(0, plays)
+-            play.performClick()
+-            play.performClick()
+-            assertEquals(1, plays)
+-            assertFalse(dialog.isShowing)
+-            val other = activity.showProjectionMenu(true, {}, {}, {}, null)
+-            assertFalse(children(other.window!!.decorView).filterIsInstance<TextView>().any { it.text == "用原车蓝牙播放" })
+-            other.dismiss()
++            checkChoices(true, listOf("后台保持", "取消", "彻底断开"), "projection-$widthDp")
++            checkChoices(false, listOf("取消", "彻底断开"), "projection-waiting-$widthDp")
+         } finally {
+             controller.pause().stop().destroy()
+             res.updateConfiguration(restore, res.displayMetrics)
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R39BluetoothMusicTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R39BluetoothMusicTest.kt
+@@ -73,8 +73,12 @@
+     private val loop = shadowOf(Looper.getMainLooper())
+     private val results = mutableListOf<BluetoothMusic.Result>()
+     private var current = true
++    private var pauseOnYield = false
+     private val music = BluetoothMusic(app, { current }, { it.singleOrNull() == phone },
+-        { actions.add("yield") }) { results.add(it) }
++        {
++            actions.add("yield")
++            if (pauseOnYield) current = false
++        }) { results.add(it) }
+ 
+     @Before fun setup() {
+         actions.clear()
+@@ -134,6 +138,17 @@
+         assertEquals(listOf("connect", "disconnect"), actions)
+     }
+ 
++    @Test fun pauseWhileReleasingFocusCancelsWithoutSendingPlay() {
++        bind()
++        pauseOnYield = true
++        callback!!.onConnected()
++        callback!!.onConnected()
++        loop.idleFor(6, TimeUnit.SECONDS)
++        assertEquals(listOf("connect", "yield", "disconnect"), actions)
++        assertEquals(listOf(BluetoothMusic.Result.CANCELLED), results)
++        assertFalse(shadowOf(bluetooth).hasActiveProfileProxy(11))
++    }
++
+     @Test fun unrelatedSessionTokenCannotControlAnotherPlayer() {
+         bind()
+         controllerPackage = "com.example.another"
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R40MusicMenuTest.kt
+@@ -0,0 +1,159 @@
++package com.carmore.app
++
++import android.content.pm.ApplicationInfo
++import android.content.res.Configuration
++import android.graphics.Bitmap
++import android.graphics.Canvas
++import android.graphics.Rect
++import android.view.View
++import android.view.ViewGroup
++import android.widget.LinearLayout
++import android.widget.Switch
++import android.widget.TextView
++import java.io.File
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.Robolectric
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.RuntimeEnvironment
++import org.robolectric.annotation.Config
++import org.robolectric.annotation.GraphicsMode
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [29], manifest = Config.NONE)
++@GraphicsMode(GraphicsMode.Mode.NATIVE)
++class R40MusicMenuTest {
++    @Test @Config(qualifiers = "zh-rCN-w360dp-h600dp-xhdpi")
++    fun narrowMusicCard() = checkCard(360, 1.3f, "audio-360")
++
++    @Test @Config(qualifiers = "zh-rCN-w1024dp-h600dp-land-mdpi")
++    fun wideMusicCard() = checkCard(1024, 1.5f, "audio-1024")
++
++    @Test @Config(qualifiers = "zh-rCN-w1024dp-h600dp-land-mdpi")
++    fun carScreenAtNormalScale() = checkCard(1024, 1f, "audio-car")
++
++    @Test @Config(qualifiers = "ar-rEG-ldrtl-w360dp-h600dp-xhdpi")
++    fun mirroredMusicCard() = checkCard(360, 1.5f, "audio-rtl", rtl = true)
++
++    private fun views(view: View): List<View> = if (view is ViewGroup)
++        listOf(view) + (0 until view.childCount).flatMap { views(view.getChildAt(it)) } else listOf(view)
++
++    private fun ViewGroup.boundsOf(child: View) = Rect(0, 0, child.width, child.height).apply {
++        offsetDescendantRectToMyCoords(child, this)
++    }
++
++    private fun checkLayout(group: LinearLayout, width: Int, rtl: Boolean) {
++        val cards = (0 until group.childCount).map(group::getChildAt).filterIsInstance<ViewGroup>()
++        assertEquals(2, cards.size)
++        val (first, second) = cards
++        assertTrue(cards.all { it.width > 0 && it.height > 0 && it.left >= 0 && it.right <= width })
++        if (group.orientation == LinearLayout.VERTICAL) {
++            assertTrue(first.bottom <= second.top)
++        } else {
++            assertTrue(if (rtl) second.right <= first.left else first.right <= second.left)
++        }
++        for (card in cards) {
++            val titles = views(card).filterIsInstance<TextView>()
++                .filter { it !is Switch && it.isShown && it.isClickable }
++            assertEquals(3, titles.size)
++            val leadingEdges = titles.map { card.boundsOf(it) }.map { if (rtl) it.right else it.left }
++            assertEquals(1, leadingEdges.distinct().size)
++        }
++        val visible = views(group).filter { it.isShown }
++        for (control in visible.filterIsInstance<Switch>()) {
++            val row = control.parent as ViewGroup
++            val label = views(row).filterIsInstance<TextView>()
++                .single { it !== control && it.text.toString() == control.contentDescription?.toString() }
++            val title = row.boundsOf(label)
++            val button = row.boundsOf(control)
++            assertEquals(rtl, row.layoutDirection == View.LAYOUT_DIRECTION_RTL)
++            assertEquals(control.isEnabled, label.isEnabled)
++            assertTrue(button.width() > 0 && button.left >= 0 && button.right <= row.width)
++            assertTrue(if (rtl) button.right <= title.left else title.right <= button.left)
++        }
++        val text = visible.filterIsInstance<TextView>().filter { it.text.isNotEmpty() }
++        assertTrue(text.any { it.text.startsWith("声音输出") })
++        assertTrue(text.any { it.text.contains("蓝牙") && it.text.contains("下次连接生效") })
++        for (view in text) {
++            val layout = view.layout
++            val bounds = group.boundsOf(view)
++            assertTrue(view.text.toString(), bounds.left >= 0 && bounds.right <= width &&
++                bounds.top >= 0 && bounds.bottom <= group.height && !bounds.isEmpty)
++            assertTrue(view.text.toString(), view.lineCount > 0 && layout.height <= view.height)
++            assertEquals(layout.text.length, layout.getLineEnd(view.lineCount - 1))
++            for (line in 0 until view.lineCount) {
++                assertEquals(view.text.toString(), 0, layout.getEllipsisCount(line))
++            }
++        }
++    }
++
++    private fun checkCard(widthDp: Int, scale: Float, name: String, rtl: Boolean = false) {
++        val app = RuntimeEnvironment.getApplication()
++        val initial = WirelessCarPlaySettings(enabled = true, useWifiDirect = true)
++        initial.save(app)
++        val controller = Robolectric.buildActivity(WirelessSettingsActivity::class.java)
++        val activity = controller.get()
++        val info = activity.applicationInfo
++        val oldFlags = info.flags
++        info.flags = oldFlags or ApplicationInfo.FLAG_SUPPORTS_RTL
++        val res = activity.resources
++        val original = Configuration(res.configuration)
++        val config = Configuration(original).apply { fontScale = scale }
++        res.updateConfiguration(config, res.displayMetrics)
++        controller.setup()
++        try {
++            val title = "用原车蓝牙播放"
++            val group = views(activity.findViewById(android.R.id.content)).filterIsInstance<LinearLayout>()
++                .single { it.contentDescription?.toString() == "手机连接与音乐设置" }
++            val control = views(group).filterIsInstance<Switch>()
++                .single { it.contentDescription?.toString() == title }
++            val row = control.parent as ViewGroup
++            val isolation = views(group).filterIsInstance<TextView>()
++                .single { it !is Switch && it.text.toString() == "隔离车机蓝牙媒体" }
++            assertTrue(isolation.isEnabled)
++            assertTrue(control.isShown && control.isEnabled && control.isClickable)
++            assertFalse(control.isChecked)
++            control.performClick()
++            assertTrue(control.isChecked)
++            assertEquals(initial.copy(useCarBluetooth = true), WirelessCarPlaySettings.read(app))
++            assertFalse(isolation.isEnabled)
++            group.jumpDrawablesToCurrentState()
++
++            group.layoutDirection = config.layoutDirection
++            val parent = group.parent as ViewGroup
++            val width = (widthDp * res.displayMetrics.density).toInt()
++            val groupWidth = width - parent.paddingLeft - parent.paddingRight
++            group.measure(View.MeasureSpec.makeMeasureSpec(groupWidth, View.MeasureSpec.EXACTLY),
++                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
++            group.layout(0, 0, groupWidth, group.measuredHeight)
++            assertEquals(groupWidth, group.width)
++            val expected = if (widthDp == 360) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
++            assertEquals(expected, group.orientation)
++            checkLayout(group, groupWidth, rtl)
++            val height = if (scale == 1f) 600 else group.height + 2 * parent.paddingTop
++            assertTrue(group.height <= height)
++            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
++            try {
++                val canvas = Canvas(bitmap)
++                canvas.drawColor(0xffe9eef6.toInt())
++                canvas.translate(parent.paddingLeft.toFloat(), (height - group.height) / 2f)
++                group.draw(canvas)
++                val folder = File("build/reports/r40").apply { mkdirs() }
++                folder.resolve("$name.png").outputStream().use {
++                    assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
++                }
++            } finally {
++                bitmap.recycle()
++            }
++            assertTrue(row.performClick())
++            assertFalse(control.isChecked)
++            assertTrue(isolation.isEnabled)
++            assertEquals(initial, WirelessCarPlaySettings.read(app))
++        } finally {
++            controller.pause().stop().destroy()
++            info.flags = oldFlags
++            res.updateConfiguration(original, res.displayMetrics)
++        }
++    }
++}
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R40MusicSettingTest.kt
+@@ -0,0 +1,66 @@
++package com.carmore.app
++
++import android.view.View
++import android.view.ViewGroup
++import android.widget.Switch
++import android.widget.TextView
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.Robolectric
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.RuntimeEnvironment
++import org.robolectric.annotation.Config
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [27], manifest = Config.NONE)
++class R40MusicSettingTest {
++    private val app = RuntimeEnvironment.getApplication()
++
++    @Test fun upgradingNeverOptsIn() {
++        for (legacy in listOf("1:p2p", "1:manual", """{"enabled":true,"sound":"STANDARD"}"""))
++            assertFalse(WirelessCarPlaySettings.decode(legacy).useCarBluetooth)
++    }
++
++    @Test fun optionKeepsTheSelectedAudioModeAndDoesNotChangeWiredAudio() {
++        for (sound in WirelessSound.entries) for (direct in listOf(true, false)) {
++            val old = WirelessCarPlaySettings(enabled = true, sound = sound, useWifiDirect = direct,
++                isolateBluetoothMedia = true)
++            val next = old.copy(useCarBluetooth = true)
++            next.save(app)
++            assertEquals(next, WirelessCarPlaySettings.read(app))
++            assertEquals(old.audioPlan(false), next.audioPlan(false))
++            assertFalse(next.audioPlan(false).useCarBluetooth)
++            val plan = next.audioPlan(true)
++            assertTrue(plan.useCarBluetooth)
++            assertFalse(plan.isolate)
++            assertEquals(sound, plan.choice)
++            assertFalse(old.canResumeWith(next))
++            assertTrue(next.canResumeWith(WirelessCarPlaySettings.read(app)))
++            assertEquals(old.audioPlan(true), next.copy(useCarBluetooth = false).audioPlan(true))
++        }
++    }
++
++    private fun all(view: View): List<View> = if (view is ViewGroup)
++        listOf(view) + (0 until view.childCount).flatMap { all(view.getChildAt(it)) } else listOf(view)
++
++    @Test fun switchPersistsAndDisablingRestoresIsolationWithoutChangingAnyOtherSelection() {
++        val original = WirelessCarPlaySettings(enabled = true, useWifiDirect = true, sound = WirelessSound.STANDARD,
++            isolateBluetoothMedia = true, preferredPhone = "02:00:00:00:00:01", launchOnBluetooth = true)
++        original.save(app)
++        for (enabled in listOf(false, true)) {
++            val host = Robolectric.buildActivity(WirelessSettingsActivity::class.java).setup()
++            try {
++                val views = all(host.get().findViewById(android.R.id.content))
++                val toggle = views.filterIsInstance<Switch>().single { it.contentDescription == "用原车蓝牙播放" }
++                val isolate = views.filterIsInstance<TextView>().single { it.text.startsWith("隔离车机蓝牙媒体") }
++                assertEquals(enabled, toggle.isChecked)
++                assertEquals(!enabled, isolate.isEnabled)
++                toggle.performClick()
++                assertEquals(!enabled, toggle.isChecked)
++                assertEquals(enabled, isolate.isEnabled)
++                assertEquals(original.copy(useCarBluetooth = !enabled), WirelessCarPlaySettings.read(app))
++            } finally { host.pause().stop().destroy() }
++        }
++    }
++}
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R40MusicTriggerTest.kt
+@@ -0,0 +1,127 @@
++package com.carmore.app
++
++import org.junit.Assert.*
++import org.junit.Test
++
++class R40MusicTriggerTest {
++    private val trigger = CarMusicTrigger()
++    private val requests = mutableListOf<Any>()
++    private var cancellations = 0
++    private fun foreground() = trigger.listen { if (it == null) cancellations++ else requests.add(it) }
++    private fun phone(start: Boolean, now: Long) = trigger.update(true, start, now)
++    private fun stream(start: Boolean, now: Long) = trigger.update(false, start, now)
++
++    @Test fun newStartCanSendOnceAndOnlyWhileStillPlaying() {
++        foreground()
++        assertTrue(requests.isEmpty())
++        phone(true, 100)
++        phone(true, 300)
++        val first = requests.single()
++        assertTrue(trigger.isCurrent(first))
++        trigger.finish(first, true, 400)
++        assertFalse(trigger.isCurrent(first))
++        phone(true, 450)
++        phone(false, 520)
++        phone(true, 690)
++        assertEquals(1, requests.size)
++        phone(false, 2_000)
++        phone(true, 5_000)
++        assertEquals(2, requests.size)
++        assertTrue(trigger.isCurrent(requests.last()))
++    }
++
++    @Test fun earlyPlayingAndTheTwoShortHandoffsFromR39DoNotCountAsRequests() {
++        for (gap in listOf(7L, 14L)) {
++            trigger.listen(null)
++            phone(true, 10)
++            phone(false, 4_000)
++            foreground()
++            phone(true, 4_000 + gap)
++            phone(true, 4_900)
++            assertTrue(requests.isEmpty())
++        }
++    }
++
++    @Test fun quickRetryAfterTheRecordedShortPauseCanPlayEvenWhenBindingWasSlow() {
++        foreground()
++        for (start in listOf(100L, 4_000L)) {
++            phone(true, start)
++            val first = requests.last()
++            val count = requests.size
++            trigger.finish(first, true, start + if (start == 100L) 30L else 1_290L)
++            phone(false, start + 1_320L)
++            phone(true, start + 1_520L)
++            assertEquals(count + 1, requests.size)
++            assertTrue(trigger.isCurrent(requests.last()))
++            assertFalse(trigger.isCurrent(first))
++            phone(false, start + 2_000L)
++        }
++    }
++
++    @Test fun handoffChatterAfterASentRequestStillDoesNotTriggerASecondPlay() {
++        foreground()
++        phone(true, 0)
++        trigger.finish(requests.single(), true, 20)
++        phone(false, 1_320)
++        phone(true, 1_327)
++        phone(false, 1_350)
++        phone(true, 1_364)
++        assertEquals(1, requests.size)
++    }
++
++    @Test fun aStopBeforeBluetoothIsReadyInvalidatesTheRequest() {
++        foreground()
++        phone(true, 100)
++        val stale = requests.single()
++        phone(false, 500)
++        assertFalse(trigger.isCurrent(stale))
++        assertEquals(1, cancellations)
++        phone(true, 1_500)
++        val next = requests.last()
++        trigger.finish(stale, true, 1_600)
++        assertFalse(trigger.isCurrent(stale))
++        assertTrue(trigger.isCurrent(next))
++    }
++
++    @Test fun carPlayStreamCancelsAndStreamEndingNeverStartsBluetooth() {
++        foreground()
++        phone(true, 100)
++        stream(true, 120)
++        assertFalse(trigger.isCurrent(requests.single()))
++        phone(false, 900)
++        phone(true, 1_700)
++        stream(false, 2_000)
++        assertEquals(1, requests.size)
++        assertEquals(1, cancellations)
++    }
++
++    @Test fun reattachingCannotReplayAnOldOrBackgroundTransition() {
++        phone(true, 10)
++        foreground()
++        assertTrue(requests.isEmpty())
++        phone(false, 100)
++        phone(true, 2_000)
++        val first = requests.single()
++        trigger.listen(null)
++        assertFalse(trigger.isCurrent(first))
++        phone(false, 3_000)
++        phone(true, 5_000)
++        foreground()
++        assertEquals(1, requests.size)
++        trigger.reset()
++        assertFalse(trigger.isCurrent(first))
++        phone(true, 6_000)
++        assertEquals(1, requests.size)
++    }
++
++    @Test fun failureDoesNotRetryUntilAnotherPlay() {
++        foreground()
++        phone(true, 10)
++        trigger.finish(requests.single(), false, 100)
++        phone(true, 1_000)
++        assertEquals(1, requests.size)
++        phone(false, 1_330)
++        phone(true, 2_050)
++        assertEquals(2, requests.size)
++    }
++}
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R40PairedPhonesTest.kt
+@@ -0,0 +1,81 @@
++package com.carmore.app
++
++import android.Manifest
++import android.bluetooth.BluetoothDevice
++import android.bluetooth.BluetoothManager
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.RuntimeEnvironment
++import org.robolectric.Shadows.shadowOf
++import org.robolectric.annotation.Config
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [27], manifest = Config.NONE)
++class R40PairedPhonesTest {
++    private val app get() = RuntimeEnvironment.getApplication()
++    private val adapter get() = requireNotNull(app.getSystemService(BluetoothManager::class.java)?.adapter)
++    private val saved = "02:00:00:00:00:01"
++
++    private fun paired(name: String, address: String): BluetoothDevice =
++        adapter.getRemoteDevice(address).also {
++            shadowOf(it).setName(name)
++            shadowOf(it).setBondState(BluetoothDevice.BOND_BONDED)
++        }
++
++    @Test fun onlyMatchingNamesNeedSuffixesAndSelectionUsesTheAddress() {
++        shadowOf(adapter).setEnabled(true)
++        val first = paired("iPhone", saved)
++        val second = paired("iPhone", "02:00:00:00:00:02")
++        val unique = paired("Work IPHONE", "02:00:00:00:00:03")
++        val other = paired("Speaker", "02:00:00:00:00:04")
++        shadowOf(adapter).setBondedDevices(mutableSetOf(unique, other, second, first))
++
++        val choices = PairedPhones.read(app)
++        assertEquals(listOf("iPhone · 00:01", "iPhone · 00:02", "Work IPHONE"), choices.phones.map { it.first })
++        assertEquals(second.address, choices.phones[1].second)
++        assertEquals("iPhone · 00:02", choices.selectedLabel(second.address))
++        assertEquals("Work IPHONE", choices.selectedLabel(unique.address))
++        assertEquals(2, choices.checkedIndex(second.address, includeAuto = true))
++        assertEquals(1, choices.checkedIndex(second.address, includeAuto = false))
++        assertEquals(-1, choices.checkedIndex(other.address, includeAuto = true))
++        assertTrue(choices.selectedLabel(other.address).contains("重新选择"))
++    }
++
++    @Test fun automaticSelectionAndMissingSavedPhoneStayDistinct() {
++        shadowOf(adapter).setEnabled(true)
++        shadowOf(adapter).setBondedDevices(mutableSetOf())
++        val choices = PairedPhones.read(app)
++        assertTrue(choices.emptyHint.contains("配对"))
++        assertEquals("自动选择", choices.selectedLabel(null))
++        assertEquals(0, choices.checkedIndex(null, includeAuto = true))
++        assertEquals(-1, choices.checkedIndex(null, includeAuto = false))
++        assertEquals(-1, choices.checkedIndex(saved, includeAuto = true))
++        assertEquals(-1, choices.checkedIndex(saved, includeAuto = false))
++        assertTrue(choices.selectedLabel(saved).contains("重新选择"))
++    }
++
++    @Test fun bluetoothOffDoesNotSuggestTheSavedPhoneWasRemoved() {
++        shadowOf(adapter).setEnabled(false)
++        val choices = PairedPhones.read(app)
++        assertTrue(choices.phones.isEmpty())
++        assertTrue(choices.emptyHint.contains("开启"))
++        assertTrue(choices.selectedLabel(saved).contains("已指定"))
++        assertFalse(choices.selectedLabel(saved).contains("重新选择"))
++        assertFalse(choices.selectedLabel(saved).contains(saved))
++    }
++
++    @Test @Config(sdk = [33], manifest = Config.NONE)
++    fun missingPermissionDoesNotExposeTheSavedPhoneOrSelectAuto() {
++        shadowOf(app).denyPermissions(Manifest.permission.BLUETOOTH_CONNECT)
++        val choices = PairedPhones.read(app)
++        assertTrue(choices.phones.isEmpty())
++        assertTrue(choices.emptyHint.contains("附近设备"))
++        assertTrue(choices.selectedLabel(saved).contains("已指定"))
++        assertFalse(choices.selectedLabel(saved).contains(saved))
++        assertEquals(-1, choices.checkedIndex(saved, includeAuto = true))
++    }
++}
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R40SelectionFlowTest.kt
+@@ -0,0 +1,101 @@
++package com.carmore.app
++
++import android.app.AlertDialog
++import android.bluetooth.BluetoothDevice
++import android.bluetooth.BluetoothManager
++import android.os.Looper
++import android.view.View
++import android.view.ViewGroup
++import android.widget.Switch
++import android.widget.TextView
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.Robolectric
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.RuntimeEnvironment
++import org.robolectric.Shadows.shadowOf
++import org.robolectric.annotation.Config
++import org.robolectric.shadows.ShadowAlertDialog
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [27], manifest = Config.NONE)
++class R40SelectionFlowTest {
++    private val app = RuntimeEnvironment.getApplication()
++    private fun labels(v: View): List<TextView> = when (v) {
++        is ViewGroup -> (0 until v.childCount).flatMap { labels(v.getChildAt(it)) }
++        is TextView -> listOf(v)
++        else -> emptyList()
++    }
++
++    private fun settings(run: (List<TextView>) -> Unit) {
++        WirelessCarPlaySettings(enabled = true, useWifiDirect = true).save(app)
++        val host = Robolectric.buildActivity(WirelessSettingsActivity::class.java).setup()
++        try { run(labels(host.get().findViewById(android.R.id.content))) }
++        finally { host.pause().stop().destroy() }
++    }
++
++    private fun dialog() = ShadowAlertDialog.getLatestAlertDialog()
++    private fun settle() { shadowOf(Looper.getMainLooper()).idle() }
++    private fun choose(index: Int) {
++        assertTrue(dialog().listView.performItemClick(null, index, index.toLong()))
++        settle()
++    }
++
++    @Test fun automaticLaunchNeedsAConfirmedPhoneAndGoingBackToAutoClearsIt() {
++        val adapter = app.getSystemService(BluetoothManager::class.java)!!.adapter!!
++        shadowOf(adapter).setEnabled(true)
++        val phone = adapter.getRemoteDevice("02:00:00:00:00:01")
++        shadowOf(phone).setName("测试 iPhone")
++        shadowOf(phone).setBondState(BluetoothDevice.BOND_BONDED)
++        shadowOf(adapter).setBondedDevices(mutableSetOf(phone))
++        settings { views ->
++            val launch = views.filterIsInstance<Switch>().single { it.contentDescription == "首页蓝牙自动连接" }
++            launch.performClick()
++            assertFalse(launch.isChecked)
++            assertEquals(1, dialog().listView.count)
++            choose(0)
++            dialog().getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
++            settle()
++            assertNull(WirelessCarPlaySettings.read(app).preferredPhone)
++            assertFalse(launch.isChecked)
++            launch.performClick()
++            choose(0)
++            dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
++            settle()
++            assertTrue(launch.isChecked)
++            assertTrue(views.any { it.text == "测试 iPhone" })
++            assertEquals(phone.address, WirelessCarPlaySettings.read(app).preferredPhone)
++            views.single { it.text == "首选 iPhone" }.performClick()
++            assertEquals(1, dialog().listView.checkedItemPosition)
++            choose(0)
++            assertNull(WirelessCarPlaySettings.read(app).preferredPhone)
++            assertFalse(WirelessCarPlaySettings.read(app).launchOnBluetooth || launch.isChecked)
++        }
++    }
++
++    @Test fun cancelledIsolationStaysOffAndPlaybackRestoresTheSavedChoice() = settings { views ->
++        val isolate = views.filterIsInstance<Switch>().single { it.contentDescription == "隔离车机蓝牙媒体" }
++        val music = views.filterIsInstance<Switch>().single { it.contentDescription == "用原车蓝牙播放" }
++        isolate.performClick()
++        dialog().cancel()
++        settle()
++        assertFalse(isolate.isChecked)
++        assertFalse(WirelessCarPlaySettings.read(app).isolateBluetoothMedia)
++        isolate.performClick()
++        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
++        settle()
++        assertTrue(isolate.isChecked)
++        music.performClick()
++        assertTrue(music.isChecked)
++        assertFalse(isolate.isEnabled || isolate.isChecked)
++        music.performClick()
++        assertTrue(isolate.isEnabled && isolate.isChecked)
++        views.single { it.text == "声音输出" }.performClick()
++        assertEquals(WirelessSound.entries.size, dialog().listView.count)
++        choose(WirelessSound.BLUETOOTH.ordinal)
++        assertFalse(isolate.isEnabled || isolate.isChecked)
++        assertFalse(music.isChecked)
++        assertTrue(WirelessCarPlaySettings.read(app).isolateBluetoothMedia)
++    }
++}
+--- a/src/scripts/SignCarMore.java
++++ b/src/scripts/SignCarMore.java
+@@ -10,8 +10,8 @@
+     private static final String R18 = "f2a67a4ef1298302c6a080773b66739b10291be2d949b7698c987af0a5f1a535";
+     private static final String TOOL_HASH = "3716d9311e55d2b0918a2fd9d54ba9e406c5f6abeea700b287f11259bc163dec";
+     private static final Path TOOL = Paths.get("tools", "apksigner.jar");
+-    private static final Path INPUT = Paths.get("tools", "CarMore-110.unsigned");
+-    private static final Path OUTPUT = Paths.get("CarMore-v1.1-R39-Release.apk");
++    private static final Path INPUT = Paths.get("tools", "CarMore-111.unsigned");
++    private static final Path OUTPUT = Paths.get("CarMore-v1.1-R40-Release.apk");
+ 
+     private static void check(Path path, String expected) throws Exception {
+         byte[] digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path));
+--- a/src/scripts/patch_p57rc.py
++++ b/src/scripts/patch_p57rc.py
+@@ -73,10 +73,10 @@
+         '    <usb-device vendor-id="1452" />\n</resources>\n', encoding="utf-8",
+     )
+     config = resources / "apktool.yml"
+-    edit(config, lambda text: replace(text, "versionCode: 101", "versionCode: 110"))
+-    edit(config, lambda text: replace(text, "versionName: v1.1", "versionName: v1.1-R39"))
+-    root.set(ANDROID + "versionCode", "110")
+-    root.set(ANDROID + "versionName", "v1.1-R39")
++    edit(config, lambda text: replace(text, "versionCode: 101", "versionCode: 111"))
++    edit(config, lambda text: replace(text, "versionName: v1.1", "versionName: v1.1-R40"))
++    root.set(ANDROID + "versionCode", "111")
++    root.set(ANDROID + "versionName", "v1.1-R40")
+     tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+ 
+ 
+@@ -169,7 +169,7 @@
+         usb_filter, _ = parse_axml(archive.read(USB_RESOURCE))
+     manifest_attrs = attrs(manifest)
+     if (manifest_attrs["package"], manifest_attrs["versionCode"], manifest_attrs["versionName"]) != (
+-        "com.unifiedconnect.app", "110", "v1.1-R39",
++        "com.unifiedconnect.app", "111", "v1.1-R40",
+     ):
+         raise ValueError("patched APK has unexpected package or version fields")
+     permission = manifest_attrs["package"] + ".USB_PERMISSION_RESULT"
+--- a/src/scripts/update_r32_engine.py
++++ b/src/scripts/update_r32_engine.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Prepare an unsigned 110 test build only from the pinned signed 103 and matching engines."""
++"""Prepare an unsigned 111 test build only from the pinned signed 103 and matching engines."""
+ import argparse
+ import hashlib
+ import struct
+@@ -15,6 +15,8 @@
+ R32 = "780f596b05bf07e955315716aaeb4cfcbedfd4fced229ab650272110d2acaded"
+ R18 = "f2a67a4ef1298302c6a080773b66739b10291be2d949b7698c987af0a5f1a535"
+ MANIFEST = "AndroidManifest.xml"
++VERSION_CODE = 111
++VERSION_NAME = "v1.1-R40"
+ 
+ 
+ def version_only(data):
+@@ -22,7 +24,7 @@
+     result = bytearray(data)
+     pos = 8
+     names = []
+-    updated = set()
++    updated = {}
+     while pos < len(data):
+         kind, header, length = struct.unpack_from("<HHI", data, pos)
+         if length < 8:
+@@ -39,17 +41,26 @@
+                 field = pos + header + start + i * stride
+                 _, name, raw, _, _, dtype, value = struct.unpack_from("<IIIHBBI", data, field)
+                 if names[name] == "versionCode" and dtype == 16 and value == 103:
+-                    struct.pack_into("<I", result, field + 16, 110)
+-                    updated.add("code")
++                    updated["code"] = (field + 16, struct.pack("<I", 103), struct.pack("<I", VERSION_CODE))
+                 if names[name] == "versionName" and dtype == 3 and raw == value and names[value] == "v1.1-R32":
+                     offset = string_base + struct.unpack_from("<I", data, offset_base + value * 4)[0] + 2
+                     if data[offset:offset+16] != "v1.1-R32".encode("utf-16-le"):
+                         raise ValueError("unexpected encoding")
+-                    result[offset:offset+16] = "v1.1-R39".encode("utf-16-le")
+-                    updated.add("name")
++                    updated["name"] = (offset, "v1.1-R32".encode("utf-16-le"), VERSION_NAME.encode("utf-16-le"))
+             break
+         pos += length
+-    if updated != {"name", "code"} or sum(a != b for a, b in zip(data, result)) != 2:
++    # R32 -> R40 changes both decimal digits. Verify exact version-byte
++    # positions and their values rather than assuming two changed bytes.
++    if set(updated) != {"name", "code"}:
++        raise ValueError("missing original manifest version")
++    expected = {}
++    for offset, old, new in updated.values():
++        if len(old) != len(new) or data[offset:offset + len(old)] != old:
++            raise ValueError("unexpected manifest version field")
++        expected.update({offset + i: b for i, (a, b) in enumerate(zip(old, new)) if a != b})
++        result[offset:offset + len(old)] = new
++    changed = {i: b for i, (a, b) in enumerate(zip(data, result)) if a != b}
++    if len(result) != len(data) or changed != expected:
+         raise ValueError("unexpected manifest changes")
+     return bytes(result)
+ 
+@@ -73,8 +84,8 @@
+     with ZipFile(new_engine) as engine:
+         root, _ = parse_axml(engine.read(MANIFEST))
+         attrs = {k: v for _, k, v, _ in root["attrs"]}
+-        if (attrs["versionName"], attrs["versionCode"]) != ("v1.1-R39", "110"):
+-            raise ValueError("expected R39 release engine")
++        if (attrs["versionName"], attrs["versionCode"]) != (VERSION_NAME, str(VERSION_CODE)):
++            raise ValueError("expected R40 release engine")
+     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+         raw, aligned = Path(temp) / "raw.apk", Path(temp) / "aligned.apk"
+         with ZipFile(base) as original, ZipFile(raw, "w") as target:
+@@ -97,7 +108,7 @@
+                 if result.read(name) != (replace[name] if name in replace else original.read(name)):
+                     raise ValueError("mismatch: " + name)
+         aligned.rename(output)
+-        print("Verified", len(names) - 2, "unchanged entries. Unsigned R39 requires local R18 signing.")
++        print("Verified", len(names) - 2, "unchanged entries. Unsigned R40 requires local R18 signing.")
+ 
+ 
+ if __name__ == "__main__":

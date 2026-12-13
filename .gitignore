@@ -22,3 +22,11 @@ CarMore-Private*
 *签名密钥*
 *交接密码*
 local.properties
+CarMore-Check-*.txt
+*.pk8
+*.p7b
+*.pem
+key.properties
+keystore.properties
+release-signing.properties
+.env

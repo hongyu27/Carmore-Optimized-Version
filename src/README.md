@@ -1,16 +1,21 @@
-# 109 源码入口
+# 114 源码入口
 
-使用 [R38 引擎源码及合包工具](../delivery/R38/CarMore-engine-source-R38.zip)，并读[项目交接单](../项目交接单.md)。解压后的 `DiPlay-engine/` 是 Android 工程，解压后的 `src/scripts/update_r32_engine.py` 是 109 合包入口。仓库根目录的旧版脚本仅供历史复现。
+在线查看 [114 Android 工程](../source/DiPlay-engine) 和 [114 合包工具](../source/src/scripts)，或下载 [R43 引擎源码及合包工具](../delivery/R43/CarMore-engine-source-R43.zip)。构建步骤见[项目交接单](../项目交接单.md)。当前版的合包入口为 `source/src/scripts/update_r32_engine.py`，本目录下的旧版脚本仅供历史复现。
 
 ## 小文件查看改动
 
-完整源码已经包含下列修改。只想看变化或从 [106 源码](../delivery/R35/CarMore-engine-source-R35.zip) 更新工程时，可依次使用下列补丁。按顺序在源码解压根目录运行 `git apply --check` 和 `git apply`，每次指定对应补丁的绝对路径。补丁只更新引擎和构建脚本，不替换源码包内的交接文字与校验单。请使用 109 完整包内的校验表核对更新后的代码。
+114 源码已包含下列修改，无需再打补丁。如果已经有 [109 源码](../delivery/R38/CarMore-engine-source-R38.zip)，只需依次应用最后五个补丁。从 [106 源码](../delivery/R35/CarMore-engine-source-R35.zip) 开始时，依次应用八个补丁。在源码解压根目录依次运行 `git apply --check` 和 `git apply`，每次指定对应补丁的绝对路径。补丁只更新引擎和构建脚本，交接说明与校验表另见 114 源码包。
 
 | 起点 | 目标 | 补丁 |
 | --- | --- | --- |
 | 106 | 107 | [USB 保持插线重进](patches/CarMore-R36-from-R35.patch) |
 | 107 | 108 | [启动时进入与后台保持](patches/CarMore-R37-from-R36.patch) |
 | 108 | 109 | [无线投屏和音乐状态](patches/CarMore-R38-from-R37.patch) |
+| 109 | 110 | [启动准备网络与蓝牙播放测试](patches/CarMore-R39-from-R38.patch) |
+| 110 | 111 | [首选手机与原车蓝牙音乐选项](patches/CarMore-R40-from-R39.patch) |
+| 111 | 112 | [蓝牙媒体隔离实验与检查](patches/CarMore-R41-from-R40.patch) |
+| 112 | 113 | [暂停隔离、声音选择框与无线音乐](patches/CarMore-R42-from-R41.patch) |
+| 113 | 114 | [语音格式协商与车机配置检查](patches/CarMore-R43-from-R42.patch) |
 
 [R35 累积补丁](patches/CarMore-R35-from-R32.patch) 单独用于从 103 恢复到 106。R33、R34 和 R35 累积补丁各自以 103 为起点，不能叠加。
 
