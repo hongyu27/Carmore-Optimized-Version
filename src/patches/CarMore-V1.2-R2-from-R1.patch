@@ -1,0 +1,1239 @@
+diff --git a/DiPlay-engine/enginehost/build.gradle.kts b/DiPlay-engine/enginehost/build.gradle.kts
+index fda083a..d3f5e70 100644
+--- a/DiPlay-engine/enginehost/build.gradle.kts
++++ b/DiPlay-engine/enginehost/build.gradle.kts
+@@ -12,8 +12,8 @@ android {
+         applicationId = "com.carmore.engine"
+         minSdk = 24
+         targetSdk = 28
+-        versionCode = 115
+-        versionName = "V1.2 R1"
++        versionCode = 116
++        versionName = "V1.2 R2"
+     }
+
+     buildTypes {
+diff --git a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/AppleHandoff.kt b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/AppleHandoff.kt
+new file mode 100644
+index 0000000..e703f65
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/AppleHandoff.kt
+@@ -0,0 +1,110 @@
++package com.carmore.app
++
++import android.app.Activity
++import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
++import android.content.ServiceConnection
++import android.hardware.usb.UsbManager
++import android.os.Bundle
++import android.os.Handler
++import android.os.IBinder
++import android.os.Looper
++import android.os.Message
++import android.os.Messenger
++import android.os.Process
++import android.os.SystemClock
++
++/** One explicit request from the home screen to a running, private :diplay service. */
++internal object AppleHandoff {
++    const val ACTION = "com.carmore.app.RELEASE_HELD_FOR_ANDROID"
++    private const val RELEASE = 1
++    private const val RELEASED = 2
++    private const val FAILED = 3
++    private const val TOKEN = "hold"
++    private const val DEADLINE = "until"
++    private const val TIMEOUT_MS = 10_000L
++
++    fun blockUsbEntry(context: Context, intent: Intent?): Boolean =
++        (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED ||
++            intent?.component?.className == "com.carmore.app.AppleUsbEntry") &&
++            StartupRouter.androidOwnsConnection(context)
++
++    fun releaseForAndroid(home: Activity, done: (Boolean) -> Unit) {
++        val token = StartupRouter.heldToken(home)
++        if (token == null || home.isFinishing || home.isDestroyed) {
++            done(false)
++            return
++        }
++        Request(home, token, done).bind()
++    }
++
++    private class Request(
++        private val home: Activity,
++        private val token: String,
++        private val done: (Boolean) -> Unit,
++    ) : ServiceConnection {
++        private val app = home.applicationContext
++        private val main = Handler(Looper.getMainLooper())
++        private val deadline = SystemClock.elapsedRealtime() + TIMEOUT_MS
++        private val timeout = Runnable { finish(false) }
++        private var finished = false
++        private var sent = false
++
++        fun bind() {
++            main.postDelayed(timeout, TIMEOUT_MS)
++            val service = Intent(app, EngineKeepAliveService::class.java).setAction(ACTION)
++            // No BIND_AUTO_CREATE. A stale marker must never start a new CarPlay process.
++            if (!runCatching { app.bindService(service, this, 0) }.getOrDefault(false)) finish(false)
++        }
++
++        private fun finish(released: Boolean) {
++            if (finished) return
++            finished = true
++            main.removeCallbacks(timeout)
++            runCatching { app.unbindService(this) }
++            done(released && SystemClock.elapsedRealtime() < deadline && !home.isFinishing && !home.isDestroyed &&
++                StartupRouter.heldToken(app) == null)
++        }
++
++        override fun onServiceConnected(name: ComponentName, service: IBinder) {
++            if (finished || sent) return
++            if (home.isFinishing || home.isDestroyed || SystemClock.elapsedRealtime() >= deadline ||
++                token != StartupRouter.heldToken(app)) return finish(false)
++            sent = true
++            val request = Message.obtain(null, RELEASE).apply {
++                data = Bundle().apply {
++                    putString(TOKEN, token)
++                    putLong(DEADLINE, deadline)
++                }
++                replyTo = Messenger(Handler(Looper.getMainLooper()) { reply ->
++                    finish(reply.sendingUid == Process.myUid() && reply.what == RELEASED)
++                    true
++                })
++            }
++            runCatching { Messenger(service).send(request) }.onFailure { finish(false) }
++        }
++
++        // Stopping the service and delivering its final reply use separate Binder channels.
++        // After dispatch, only the reply (or our deadline) decides whether it is safe to switch.
++        override fun onServiceDisconnected(name: ComponentName) { if (!sent) finish(false) }
++        override fun onBindingDied(name: ComponentName) { if (!sent) finish(false) }
++        override fun onNullBinding(name: ComponentName) = finish(false)
++    }
++
++    fun endpoint(context: Context, release: ((Boolean) -> Unit) -> Unit): IBinder =
++        Messenger(Handler(Looper.getMainLooper()) { message ->
++            if (message.sendingUid != Process.myUid() || message.what != RELEASE) return@Handler true
++            val reply = message.replyTo ?: return@Handler true
++            val token = message.data.getString(TOKEN)
++            val deadline = message.data.getLong(DEADLINE)
++            fun answer(ok: Boolean) {
++                runCatching { reply.send(Message.obtain(null, if (ok) RELEASED else FAILED)) }
++            }
++            // Reject stale deliveries, including a request from a previous hold of the same phone.
++            if (token == null || SystemClock.elapsedRealtime() >= deadline || token != StartupRouter.heldToken(context))
++                answer(false)
++            else release(::answer)
++            true
++        }).binder
++}
+diff --git a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/CarPlayHomeBluetooth.kt b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/CarPlayHomeBluetooth.kt
+index 08e8704..0607813 100644
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/CarPlayHomeBluetooth.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/CarPlayHomeBluetooth.kt
+@@ -105,7 +105,7 @@ internal class CarPlayHomeBluetooth(private val home: Activity) : BroadcastRecei
+         } catch (_: RuntimeException) {
+             return
+         }
+-        if (!allowed || StartupRouter.blockAutomaticEntry(home)) return
++        if (!allowed || StartupRouter.suppressHomeRadio(home)) return
+         val launched = runCatching { home.startActivity(Intent(home, EngineHostActivity::class.java)) }.isSuccess
+         if (launched) {
+             lastLaunch = now
+diff --git a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineHostActivity.kt b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineHostActivity.kt
+index e642fff..005d9ab 100644
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineHostActivity.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineHostActivity.kt
+@@ -183,6 +183,13 @@ class EngineHostActivity : Activity() {
+
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
++        // The system USB alias enters this process directly, without visiting the home screen.
++        // Decline before touching a held session, asking for permissions or preparing either radio.
++        if (AppleHandoff.blockUsbEntry(this, intent)) {
++            destroyRequested = true
++            finish()
++            return
++        }
+         StartupRouter.clearReturn(this)
+         CarPlayDiagnostics.event(this, "activity created")
+         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+@@ -406,7 +413,7 @@ class EngineHostActivity : Activity() {
+
+     override fun onNewIntent(intent: Intent) {
+         super.onNewIntent(intent)
+-        if (manualDisconnect || backgroundHold || destroyRequested) return
++        if (manualDisconnect || backgroundHold || destroyRequested || AppleHandoff.blockUsbEntry(this, intent)) return
+         applyWirelessSetting()
+         if (activeTransport == CarPlayTransport.WIRELESS && hasAppleUsbDevice()) {
+             onUsbAttached()
+@@ -447,6 +454,7 @@ class EngineHostActivity : Activity() {
+
+     override fun onConfigurationChanged(newConfig: Configuration) {
+         super.onConfigurationChanged(newConfig)
++        if (!::fullscreen.isInitialized) return
+         fullscreen.restore()
+         CarPlayDiagnostics.event(this, "activity configuration_changed")
+     }
+@@ -481,6 +489,12 @@ class EngineHostActivity : Activity() {
+     }
+
+     override fun onDestroy() {
++        if (!::fullscreen.isInitialized) {
++            // A rejected USB entry never installed receivers and owns no controller or service.
++            startupExecutor.shutdownNow()
++            super.onDestroy()
++            return
++        }
+         CarPlayDiagnostics.event(this, "activity destroyed held=$backgroundHold")
+         destroyRequested = true
+         fullscreen.dispose()
+@@ -1176,7 +1190,9 @@ class EngineHostActivity : Activity() {
+         val wired = activeTransport == CarPlayTransport.WIRED && controller != null
+         usbReopen.disconnected(connectedNode.takeIf { wired && state == State.CONNECTED })
+         state = State.IDLE
++        val previous = controller
+         closeSessionOnly()
++        if (previous != null && !previous.awaitClosed(0)) watchTeardown(applicationContext, previous)
+         // The controller unbinds and detaches its own VPN. A delayed stop from this
+         // activity must never touch a later connection that is using the same service.
+         if (wired) lastManualUsbClose = SystemClock.elapsedRealtime()
+@@ -1247,7 +1263,7 @@ class EngineHostActivity : Activity() {
+     private var usbScanGeneration = 0
+
+     private fun onUsbAttached() {
+-        if (manualDisconnect || destroyRequested) return
++        if (manualDisconnect || destroyRequested || StartupRouter.androidOwnsConnection(this)) return
+         CarPlayDiagnostics.event(this, "usb attached")
+         appendLog("Apple USB attached")
+         if (reconnectRunnable != null && !wirelessRetry) return
+@@ -1820,14 +1836,48 @@ class EngineHostActivity : Activity() {
+             }
+         }
+
+-        private fun releaseHeldSession() {
++        // close() returns before the phone, USB and VPN have finished releasing.
++        // Gate a fast manual switch without sleeping or binding a stopped service.
++        private fun watchTeardown(app: Context, previous: CarPlayController) {
++            val token = StartupRouter.markClosing(app)
++            Thread({
++                if (previous.awaitClosed(Long.MAX_VALUE))
++                    holdHandlerInstance.post { StartupRouter.closed(app, token) }
++            }, "CarMore-wait-for-close").apply { isDaemon = true }.start()
++        }
++
++        /** Called only on the main thread after the private service has checked the hold token. */
++        internal fun releaseHeldForAndroid(done: (Boolean) -> Unit) {
++            val app = appContextRef ?: return done(false)
++            val closing = heldController ?: return done(false)
++            val token = StartupRouter.heldToken(app) ?: return done(false)
++            val requested = releaseHeldSession(forAndroid = true)
++            // close() starts asynchronous USB, VPN and wireless teardown. Keep the service alive
++            // until it has reported the result, and never stop a newer controller on a late reply.
++            Thread({
++                val closed = closing.awaitClosed(8_000L)
++                holdHandlerInstance.post {
++                    val same = lastController === closing && heldController == null
++                    val ours = same && token == StartupRouter.heldToken(app)
++                    val ok = ours && requested && closed
++                    if (ours) {
++                        if (!closed) watchTeardown(app, closing)
++                        StartupRouter.clearReturn(app)
++                    }
++                    done(ok && StartupRouter.heldToken(app) == null)
++                    if (same) runCatching { app.stopService(Intent(app, EngineKeepAliveService::class.java)) }
++                }
++            }, "CarMore-apple-handoff").start()
++        }
++
++        private fun releaseHeldSession(forAndroid: Boolean = false): Boolean {
+             holdHandlerInstance.removeCallbacks(retryHeldRunnable)
+             heldRetryQueued = false
+             holdHandlerInstance.removeCallbacks(releaseHeldRunnable)
+             val closing = heldController
+             val media = heldSink
+             if (closing != null) appContextRef?.let {
+-                StartupRouter.clearReturn(it)
++                if (!forAndroid) StartupRouter.clearReturn(it)
+                 CarPlayDiagnostics.event(it, "hold released transport=$heldTransport")
+             }
+             heldController = null
+@@ -1840,11 +1890,12 @@ class EngineHostActivity : Activity() {
+                 lastController = closing
+                 runCatching { closing.activeAirPlaySession()?.close() }
+             }
+-            runCatching { closing?.close() }
+-            runCatching { media?.close() }
+-            appContextRef?.let { context ->
++            val controllerClosed = runCatching { closing?.close() }.isSuccess
++            val mediaClosed = runCatching { media?.close() }.isSuccess
++            if (!forAndroid) appContextRef?.let { context ->
+                 runCatching { context.stopService(Intent(context, EngineKeepAliveService::class.java)) }
+             }
++            return controllerClosed && mediaClosed
+         }
+
+         internal const val APPLE_VENDOR_ID = 0x05ac
+diff --git a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineKeepAliveService.kt b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineKeepAliveService.kt
+index 53bcdb5..74a029a 100644
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineKeepAliveService.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/EngineKeepAliveService.kt
+@@ -44,7 +44,10 @@ class EngineKeepAliveService : Service() {
+             if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
+             @Suppress("DEPRECATION")
+             val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE) ?: return
+-            if (device.vendorId == EngineHostActivity.APPLE_VENDOR_ID) EngineHostActivity.heldAppleUsbAttached()
++            if (device.vendorId == EngineHostActivity.APPLE_VENDOR_ID &&
++                !StartupRouter.androidOwnsConnection(this@EngineKeepAliveService)) {
++                EngineHostActivity.heldAppleUsbAttached()
++            }
+         }
+     }
+
+@@ -108,7 +111,10 @@ class EngineKeepAliveService : Service() {
+         super.onDestroy()
+     }
+
+-    override fun onBind(intent: Intent?): IBinder? = null
++    override fun onBind(intent: Intent?): IBinder? =
++        if (intent?.action == AppleHandoff.ACTION)
++            AppleHandoff.endpoint(applicationContext) { EngineHostActivity.releaseHeldForAndroid(it) }
++        else null
+
+     private fun startForegroundCompat() {
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+diff --git a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/HomePhoneSwitch.kt b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/HomePhoneSwitch.kt
+new file mode 100644
+index 0000000..8948267
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/HomePhoneSwitch.kt
+@@ -0,0 +1,52 @@
++package com.carmore.app
++
++import android.app.Activity
++import android.widget.Button
++import android.widget.Toast
++
++/** Adapts the two fixed shell buttons. The shell still selects the mode and binds the service. */
++internal object HomePhoneSwitch {
++    fun install(home: Activity) {
++        // The original listener on L0 calls l(false, "android"). Resolve all three
++        // members of the pinned 115 shell before replacing that listener.
++        val shell = home.javaClass
++        val (apple, android, enter) = runCatching {
++            fun button(name: String) = shell.getDeclaredField(name).apply { isAccessible = true }.get(home) as Button
++            Triple(button("K0"), button("L0"),
++                shell.getDeclaredMethod("l", Boolean::class.javaPrimitiveType, String::class.java)
++                    .apply { isAccessible = true })
++        }.getOrNull() ?: return
++        var switching = false
++        android.setOnClickListener {
++            if (switching || !android.isEnabled || home.isFinishing || home.isDestroyed) return@setOnClickListener
++            fun retry() {
++                StartupRouter.endPending(home)
++                Toast.makeText(home, "连接还没释放，请稍后再点安卓手机。", Toast.LENGTH_LONG).show()
++            }
++            fun open() {
++                StartupRouter.beginAndroid(home)
++                runCatching { enter.invoke(home, false, "android") }.onFailure { retry() }
++            }
++
++            if (StartupRouter.heldToken(home) == null) {
++                if (StartupRouter.appleBusy(home)) retry() else open()
++                return@setOnClickListener
++            }
++            switching = true
++            val wasEnabled = apple.isEnabled
++            apple.isEnabled = false
++            android.isEnabled = false
++            StartupRouter.beginAndroid(home)
++            AppleHandoff.releaseForAndroid(home) { released ->
++                switching = false
++                apple.isEnabled = wasEnabled
++                android.isEnabled = true
++                when {
++                    home.isFinishing || home.isDestroyed || !home.hasWindowFocus() -> StartupRouter.endPending(home)
++                    released -> open()
++                    else -> retry()
++                }
++            }
++        }
++    }
++}
+diff --git a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/HomeWirelessEntry.kt b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/HomeWirelessEntry.kt
+index 1c39f41..b49392b 100644
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/HomeWirelessEntry.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/HomeWirelessEntry.kt
+@@ -4,6 +4,7 @@ import android.app.Activity
+ import android.app.ActivityManager
+ import android.app.Application
+ import android.content.Context
++import android.content.SharedPreferences
+ import android.os.Bundle
+ import android.view.ViewTreeObserver
+ import android.widget.Toast
+@@ -19,8 +20,30 @@ internal class HomeWirelessEntry(private val home: Activity) :
+     private var resumed = false
+     private var handled = false
+     @Volatile private var visit = 0
++    private val modes = home.getSharedPreferences("unified_mode", Context.MODE_PRIVATE)
++    private val modeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
++        if (key == "mode") {
++            if (modes.getString("mode", "") == "android") {
++                StartupRouter.beginAndroid(home)
++            } else {
++                StartupRouter.endPending(home)
++                disarmLegacyResume()
++            }
++        }
++    }
++
++    // Warm launcher intents go straight to the fixed shell's onNewIntent. Its only
++    // fallback when idle is last_mode. A manual return must leave that path idle,
++    // without touching the driver's startup_mode or the active service's mode.
++    private fun disarmLegacyResume() {
++        if (modes.getString("mode", "").isNullOrEmpty() && modes.contains("last_mode"))
++            modes.edit().remove("last_mode").apply()
++    }
+
+     fun install() {
++        disarmLegacyResume()
++        modes.registerOnSharedPreferenceChangeListener(modeListener)
++        HomePhoneSwitch.install(home)
+         home.application.registerActivityLifecycleCallbacks(this)
+     }
+
+@@ -28,6 +51,7 @@ internal class HomeWirelessEntry(private val home: Activity) :
+         if (!resumed || handled || !home.hasWindowFocus() || home.isFinishing || home.isDestroyed)
+             return@Runnable
+         handled = true
++        if (StartupRouter.suppressHomeRadio(home)) return@Runnable
+         val current = visit
+         WirelessModeSwitch.onHomeEntry(home.applicationContext, { current != visit }) { direct, result ->
+             val hint = WirelessModeSwitch.problem(direct, result) ?: return@onHomeEntry
+@@ -63,6 +87,8 @@ internal class HomeWirelessEntry(private val home: Activity) :
+     override fun onActivityDestroyed(activity: Activity) {
+         if (activity !== home) return
+         if (resumed) onActivityPaused(activity)
++        modes.unregisterOnSharedPreferenceChangeListener(modeListener)
++        StartupRouter.forgetHome(home)
+         home.application.unregisterActivityLifecycleCallbacks(this)
+     }
+
+@@ -75,7 +101,7 @@ internal class HomeWirelessEntry(private val home: Activity) :
+         // The shell's ModeProvider lives in this process. A persisted selection alone
+         // can outlive a car restart, so confirm that the selected runtime still exists.
+         fun projectionRunning(app: Context): Boolean {
+-            if (StartupRouter.blockAutomaticEntry(app)) return true
++            if (StartupRouter.suppressHomeRadio(app)) return true
+             val prefs = app.getSharedPreferences("unified_mode", Context.MODE_PRIVATE)
+             if (prefs.getString("stop_status", null) != "running") return false
+             val process = when (prefs.getString("mode", null)) {
+diff --git a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/SettingsActivity.kt b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/SettingsActivity.kt
+index 6bf26a5..16ca6f8 100644
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/SettingsActivity.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/SettingsActivity.kt
+@@ -15,6 +15,7 @@ import android.widget.FrameLayout
+ import android.widget.LinearLayout
+ import android.widget.ScrollView
+ import android.widget.TextView
++import android.widget.Toast
+
+ /** CarMore-style settings page for the unified app. */
+ class SettingsActivity : Activity() {
+@@ -172,12 +173,19 @@ class SettingsActivity : Activity() {
+         AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
+             .setTitle("启动时进入（下次启动生效）")
+             .setSingleChoiceItems(labels, current) { dialog, index ->
+-                dialog.dismiss()
+                 if (index != current) {
+-                    prefs().edit().putString(KEY_STARTUP, modes[index]).apply()
++                    // A head unit can kill the process as soon as the settings window closes.
++                    if (!prefs().edit().putString(KEY_STARTUP, modes[index]).commit()) {
++                        // commit() also updates the in-memory map on a failed write.
++                        prefs().edit().putString(KEY_STARTUP, modes[current]).apply()
++                        (dialog as AlertDialog).listView.setItemChecked(current, true)
++                        Toast.makeText(this, "启动选项没能保存，请重试。", Toast.LENGTH_LONG).show()
++                        return@setSingleChoiceItems
++                    }
+                     menuScroll = scroll.scrollY
+                     showMenu()
+                 }
++                dialog.dismiss()
+             }
+             .setNegativeButton("取消", null)
+             .show()
+diff --git a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/StartupRouter.kt b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/StartupRouter.kt
+index 8a72097..abad1d7 100644
+--- a/DiPlay-engine/enginehost/src/main/java/com/carmore/app/StartupRouter.kt
++++ b/DiPlay-engine/enginehost/src/main/java/com/carmore/app/StartupRouter.kt
+@@ -1,12 +1,18 @@
+ package com.carmore.app
+
+ import android.app.Activity
++import android.app.ActivityManager
+ import android.app.AlertDialog
+ import android.content.Context
+ import android.content.Intent
++import android.net.Uri
++import android.os.Bundle
++import android.os.Process
+ import android.os.SystemClock
+ import android.provider.Settings
++import android.widget.Toast
+ import java.io.File
++import java.lang.ref.WeakReference
+
+ /** Routes the app to the start page selected in Settings → 启动时进入. */
+ object StartupRouter {
+@@ -14,12 +20,12 @@ object StartupRouter {
+     private const val PREFS = "carmore_settings"
+     private const val KEY_STARTUP_MODE = "startup_mode"
+     private const val APPLE_ACTIVITY = "com.carmore.app.EngineHostActivity"
+-    private const val ANDROID_ACTIVITY = "com.baidu.carlifevehicle.CarlifeActivity"
+
+     internal const val RETURN_HOME = "com.unifiedconnect.RETURN_HOME"
+     private const val HOME = "com.unifiedconnect.app.UnifiedMainActivity"
+     private const val ROUTED = "com.carmore.app.startup_handled"
+     private const val SKIP_GUIDE = "com.carmore.app.skip_guide"
++    private const val BIND_GRACE = 21_000L // shell bind timeout is 20 s
+     private const val EXIT_GRACE = 10_000L
+     internal const val HOLD_MS = 10 * 60_000L
+
+@@ -30,17 +36,114 @@ object StartupRouter {
+         Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+     }.getOrDefault(-1)
+
+-    internal fun blockAutomaticEntry(context: Context): Boolean = runCatching {
+-        val file = marker(context)
+-        if (!file.exists()) return false
+-        val fields = file.readText().split(',')
+-        // A car reboot resets uptime. The old ten-minute hold cannot survive it.
++    private fun running(context: Context, suffix: String, pid: Int? = null): Boolean {
++        if (pid == Process.myPid()) return true
++        val processes = runCatching {
++            context.getSystemService(ActivityManager::class.java)?.runningAppProcesses
++        }.getOrNull() ?: return true // Never clear a possibly live selection if process visibility is restricted.
++        return processes.any {
++            it.uid == context.applicationInfo.uid && it.processName == context.packageName + suffix &&
++                (if (pid != null) it.pid == pid else it.importance < ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED)
++        }
++    }
++
++    private fun stamp(context: Context, kind: String) =
++        "${SystemClock.elapsedRealtime()},$kind,${System.currentTimeMillis()},${boot(context)}," +
++            "${Process.myPid()},${SystemClock.uptimeMillis()}"
++
++    // Only the process that recorded a pause can keep it alive. A force-stop invalidates
++    // both the pending connection and a previous hold, even within their normal timeout.
++    private fun validStamp(context: Context, file: File, owner: String): String? = runCatching {
++        if (!file.exists()) return null
++        val value = file.readText()
++        val fields = value.split(',')
+         val previousBoot = fields.getOrNull(3)?.toIntOrNull() ?: -1
+-        if (previousBoot >= 0 && boot(context).let { it >= 0 && it != previousBoot }) return false
+-        val age = SystemClock.elapsedRealtime() - fields[0].toLong()
+-        val limit = if (fields[1] == "hold") HOLD_MS else EXIT_GRACE
+-        age in 0 until limit && kotlin.math.abs(System.currentTimeMillis() - fields[2].toLong()) < limit
+-    }.getOrDefault(false)
++        if (previousBoot >= 0 && boot(context).let { it >= 0 && it != previousBoot }) return null
++        val limit = when (fields[1]) {
++            "hold" -> HOLD_MS
++            "android" -> BIND_GRACE
++            "disconnect" -> EXIT_GRACE
++            "closing" -> Long.MAX_VALUE
++            else -> return null
++        }
++        // Hold expiry is scheduled with Handler.postDelayed. Use that same clock
++        // across deep sleep and GPS clock corrections, while accepting 115 markers.
++        val since = fields.getOrNull(5)?.toLongOrNull()
++        val age = if (since != null) SystemClock.uptimeMillis() - since
++            else SystemClock.elapsedRealtime() - fields[0].toLong()
++        if (age !in 0 until limit) return null
++        if (since == null && kotlin.math.abs(System.currentTimeMillis() - fields[2].toLong()) >= limit) return null
++        value.takeIf { running(context, owner, fields.getOrNull(4)?.toIntOrNull()) }
++    }.getOrNull()
++
++    internal fun blockAutomaticEntry(context: Context) = validStamp(context, marker(context), ":diplay") != null
++
++    internal fun heldToken(context: Context) =
++        validStamp(context, marker(context), ":diplay")?.takeIf { it.split(',')[1] == "hold" }
++
++    private fun pending(context: Context) = File(context.filesDir, "android-start-pending")
++    private fun closing(context: Context) = File(context.filesDir, "carplay-closing")
++    @Volatile private var androidHome = WeakReference<Activity>(null)
++
++    internal fun markClosing(context: Context): String {
++        val token = stamp(context, "closing")
++        runCatching { writePrivateSnapshot(closing(context), token) }
++        return token
++    }
++
++    // Both calls run on the projection main thread. An older teardown may not
++    // release the guard for a newer session.
++    internal fun closed(context: Context, token: String) {
++        runCatching { closing(context).let { if (it.readText() == token) it.delete() } }
++    }
++
++    internal fun appleClosing(context: Context) = validStamp(context, closing(context), ":diplay") != null
++
++    internal fun beginAndroid(context: Context) {
++        if (context is Activity) androidHome = WeakReference(context)
++        WirelessModeSwitch.cancel()
++        runCatching { writePrivateSnapshot(pending(context), stamp(context, "android")) }
++    }
++
++    internal fun endPending(context: Context) {
++        runCatching { pending(context).delete() }
++    }
++
++    private fun modeCall(context: Context, method: String, arg: String? = null): Bundle? = runCatching {
++        context.contentResolver.call(Uri.parse("content://${context.packageName}.mode"), method, arg, null)
++    }.getOrNull()
++
++    // The CarLife boot/USB receivers share :carlife with the runtime. Only the
++    // actual service counts. Android O and later still expose the app's own services.
++    @Suppress("DEPRECATION")
++    private fun serviceRunning(context: Context, name: String, process: String): Boolean {
++        val services = runCatching {
++            context.getSystemService(ActivityManager::class.java)?.getRunningServices(Int.MAX_VALUE)
++        }.getOrNull() ?: return running(context, process)
++        return services.any {
++            it.uid == context.applicationInfo.uid && it.pid > 0 && it.restarting == 0L &&
++                it.process == context.packageName + process && it.service?.className == name
++        }
++    }
++
++    internal fun appleBusy(context: Context) = appleClosing(context) ||
++        serviceRunning(context, EngineKeepAliveService::class.java.name, ":diplay")
++
++    // USB events arrive in :diplay. Do not rely on a SharedPreferences cache or
++    // wake a stale engine. The pending guard also covers the pre-bind interval.
++    internal fun androidOwnsConnection(context: Context): Boolean {
++        if (validStamp(context, pending(context), "") != null) return true
++        return serviceRunning(context, "com.unifiedconnect.app.AndroidRuntimeService", ":carlife")
++    }
++
++    internal fun suppressHomeRadio(context: Context): Boolean =
++        androidHome.get()?.let { it === context || it.applicationContext === context } == true ||
++            context.getSharedPreferences("unified_mode", Context.MODE_PRIVATE).getString("mode", "") == "android" ||
++            validStamp(context, pending(context), "") != null || blockAutomaticEntry(context) || appleClosing(context)
++
++    internal fun forgetHome(home: Activity) {
++        if (androidHome.get() === home) androidHome.clear()
++    }
+
+     internal fun clearReturn(context: Context) {
+         runCatching { marker(context).delete() }
+@@ -49,7 +152,7 @@ object StartupRouter {
+     internal fun returnHome(activity: Activity, held: Boolean) {
+         val reason = if (held) "hold" else "disconnect"
+         val saved = runCatching {
+-            writePrivateSnapshot(marker(activity), "${SystemClock.elapsedRealtime()},$reason,${System.currentTimeMillis()},${boot(activity)}")
++            writePrivateSnapshot(marker(activity), stamp(activity, reason))
+         }.isSuccess
+         val opened = runCatching {
+             activity.startActivity(Intent(RETURN_HOME).setClassName(activity, HOME)
+@@ -89,33 +192,72 @@ object StartupRouter {
+             entry.putExtra(SKIP_GUIDE, true)
+             return // In particular, leave the shell's explicit RESTART_MODE intact.
+         }
+-        // The shell checks this action *after* this hook. Suppress its second,
+-        // independent last_mode launch, even when the requested startup page is home.
+-        entry.action = RETURN_HOME
+-        val returning = action == RETURN_HOME || entry.getBooleanExtra(ROUTED, false) ||
+-            entry.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0 || blockAutomaticEntry(activity)
++        val repeat = entry.getBooleanExtra(ROUTED, false) ||
++            entry.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+         entry.putExtra(ROUTED, true)
+-        if (returning) {
++        // RETURN_HOME suppresses the legacy last_mode fallback, but it also tells the
++        // shell to STOP a selected runtime. Do not send it for an Android startup.
++        entry.action = RETURN_HOME
++        if (action == RETURN_HOME) {
++            entry.putExtra(SKIP_GUIDE, true)
++            return
++        }
++        val state = modeCall(activity, "read")
++        val selected = state?.getString("mode")
++            ?: activity.getSharedPreferences("unified_mode", Context.MODE_PRIVATE).getString("mode", "").orEmpty()
++        if (repeat || blockAutomaticEntry(activity)) {
+             entry.putExtra(SKIP_GUIDE, true)
+-            CarPlayDiagnostics.event(activity, "startup stay_home")
++            if (selected == "android" && androidOwnsConnection(activity)) entry.action = Intent.ACTION_MAIN
+             return
+         }
+-        val mode = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+-            .getString(KEY_STARTUP_MODE, "home") ?: "home"
+-        val target = when (mode) {
+-            "apple" -> APPLE_ACTIVITY
+-            "android" -> ANDROID_ACTIVITY
+-            else -> return
++
++        val target = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_STARTUP_MODE, "home")
++        if (selected.isNotEmpty()) {
++            val active = when (selected) {
++                "android" -> androidOwnsConnection(activity)
++                "apple" -> running(activity, ":diplay")
++                else -> true
++            }
++            if (active) {
++                entry.action = Intent.ACTION_MAIN
++                entry.putExtra(SKIP_GUIDE, true)
++                return
++            }
++            // A killed runtime leaves its mode behind. Compare-and-clear only the
++            // stale mode, never an intervening selection or a live service.
++            if (selected != target || selected != "android" || state?.getString("stop_status") != "running") {
++                if (modeCall(activity, "clear", selected)?.getString("mode") != "") return
++            }
++        }
++
++        if (target == "android") {
++            if (appleBusy(activity)) {
++                Toast.makeText(activity, "苹果连接仍在使用，请先断开再切换。", Toast.LENGTH_LONG).show()
++                return
++            }
++            beginAndroid(activity)
++            val reply = modeCall(activity, "select", "android")
++            val ready = reply?.getBoolean("accepted") == true && reply.getString("mode") == "android"
++            if (ready) {
++                // The unmodified home now binds AndroidRuntimeService, waits for its
++                // ready reply, then opens CarLife once, just like a manual selection.
++                entry.action = Intent.ACTION_MAIN
++            } else {
++                endPending(activity)
++                Toast.makeText(activity, "暂时无法启动 CarLife，请点安卓手机重试。", Toast.LENGTH_LONG).show()
++            }
++            CarPlayDiagnostics.event(activity, "startup android selected=$ready")
++            return
+         }
+-        val intent = Intent().apply {
+-            setClassName(activity, target)
+-            this.action = Intent.ACTION_MAIN
++        if (target != "apple" || androidOwnsConnection(activity)) return
++        val intent = Intent(Intent.ACTION_MAIN).apply {
++            setClassName(activity, APPLE_ACTIVITY)
+             addCategory(Intent.CATEGORY_LAUNCHER)
+             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                 Intent.FLAG_ACTIVITY_NO_ANIMATION)
+         }
+         val opened = runCatching { activity.startActivity(intent) }.isSuccess
+         if (opened) activity.overridePendingTransition(0, 0)
+-        CarPlayDiagnostics.event(activity, "startup target=$mode opened=$opened")
++        CarPlayDiagnostics.event(activity, "startup apple opened=$opened")
+     }
+ }
+diff --git a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/AppleHandoffTest.kt b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/AppleHandoffTest.kt
+new file mode 100644
+index 0000000..176dfc5
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/AppleHandoffTest.kt
+@@ -0,0 +1,219 @@
++package com.carmore.app
++
++import android.app.Activity
++import android.content.ComponentName
++import android.content.Context
++import android.content.ContextWrapper
++import android.content.Intent
++import android.content.ServiceConnection
++import android.hardware.usb.UsbManager
++import android.os.Bundle
++import android.os.Looper
++import android.os.Messenger
++import android.widget.Button
++import java.util.concurrent.TimeUnit
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.Robolectric
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.Shadows.shadowOf
++import org.robolectric.annotation.Config
++import org.robolectric.annotation.Implements
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [27], manifest = Config.NONE, shadows = [AppleHandoffTest.LocalMessenger::class])
++class AppleHandoffTest {
++    // The default ShadowMessenger only records send(). Exercise Android's local binder delivery.
++    @Implements(Messenger::class)
++    class LocalMessenger
++
++    // Robolectric records bindService in the started-services queue too. Observe the real calls
++    // before forwarding them, so an accidental start or BIND_AUTO_CREATE cannot hide in that queue.
++    class Calls(base: Context) : ContextWrapper(base) {
++        val binds = mutableListOf<Pair<Intent, Int>>()
++        val starts = mutableListOf<Intent>()
++        override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
++            binds += service to flags
++            return super.bindService(service, conn, flags)
++        }
++        override fun startService(service: Intent): ComponentName? {
++            starts += service
++            return super.startService(service)
++        }
++        override fun startForegroundService(service: Intent): ComponentName? {
++            starts += service
++            return super.startForegroundService(service)
++        }
++    }
++
++    // Match the fixed shell's actual names and reflection signatures.
++    class Shell : Activity() {
++        lateinit var K0: Button
++        lateinit var L0: Button
++        lateinit var calls: Calls
++        val entries = mutableListOf<Pair<Boolean, String>>()
++        override fun onCreate(state: Bundle?) {
++            super.onCreate(state)
++            calls = Calls(super.getApplicationContext())
++            K0 = Button(this)
++            L0 = Button(this)
++        }
++        override fun getApplicationContext(): Context =
++            if (::calls.isInitialized) calls else super.getApplicationContext()
++        fun l(restart: Boolean, mode: String) { entries += restart to mode }
++    }
++
++    private val controller = Robolectric.buildActivity(Shell::class.java).setup()
++    private val home = controller.get()
++    private val app = shadowOf(home.application)
++    private val main = shadowOf(Looper.getMainLooper())
++    private val results = mutableListOf<Boolean>()
++
++    private fun returnToHome(held: Boolean) {
++        val engine = Robolectric.buildActivity(Activity::class.java).setup().get()
++        StartupRouter.returnHome(engine, held)
++        shadowOf(engine).nextStartedActivity
++        controller.windowFocusChanged(true)
++    }
++
++    private fun endpoint(release: ((Boolean) -> Unit) -> Unit) {
++        app.setComponentNameAndServiceForBindService(
++            ComponentName(home, EngineKeepAliveService::class.java), AppleHandoff.endpoint(home, release),
++        )
++    }
++
++    private fun bind(release: ((Boolean) -> Unit) -> Unit) {
++        endpoint(release)
++        AppleHandoff.releaseForAndroid(home) { results += it }
++    }
++
++    private fun assertBoundOnlyToExistingService() {
++        val (intent, flags) = home.calls.binds.single()
++        assertEquals(ComponentName(home, EngineKeepAliveService::class.java), intent.component)
++        assertEquals(AppleHandoff.ACTION, intent.action)
++        assertEquals(0, flags and Context.BIND_AUTO_CREATE)
++        assertTrue(home.calls.starts.isEmpty())
++    }
++
++    @Test fun idleAndManualDisconnectNeverStartOrBindAnEngine() {
++        StartupRouter.clearReturn(home)
++        bind { fail("no hold") }
++        returnToHome(false)
++        bind { fail("disconnect is not a hold") }
++        main.idle()
++        assertEquals(listOf(false, false), results)
++        assertTrue(app.boundServiceConnections.isEmpty())
++        assertTrue(app.unboundServiceConnections.isEmpty())
++        assertTrue(home.calls.binds.isEmpty())
++        assertTrue(home.calls.starts.isEmpty())
++    }
++
++    @Test fun waitsForTheReleaseAcknowledgementAndUnbindsOnce() {
++        returnToHome(true)
++        lateinit var reply: (Boolean) -> Unit
++        bind { reply = it }
++        main.idle()
++        assertTrue(results.isEmpty())
++        StartupRouter.clearReturn(home)
++        reply(true)
++        main.idleFor(12, TimeUnit.SECONDS)
++        assertEquals(listOf(true), results)
++        assertEquals(1, app.unboundServiceConnections.size)
++        assertBoundOnlyToExistingService()
++    }
++
++    @Test fun androidButtonWaitsForReleaseAndRepeatedTapsOnlyEnterOnce() {
++        returnToHome(true)
++        lateinit var reply: (Boolean) -> Unit
++        endpoint { reply = it }
++        HomePhoneSwitch.install(home)
++        home.L0.performClick()
++        home.L0.performClick()
++        main.idle()
++        assertTrue(home.entries.isEmpty())
++        assertTrue(StartupRouter.androidOwnsConnection(home))
++        assertFalse(home.K0.isEnabled)
++        assertFalse(home.L0.isEnabled)
++        assertBoundOnlyToExistingService()
++        StartupRouter.clearReturn(home)
++        reply(true)
++        reply(true)
++        main.idle()
++        assertEquals(listOf(false to "android"), home.entries)
++        assertTrue(home.K0.isEnabled)
++        assertTrue(home.L0.isEnabled)
++        assertEquals(1, app.unboundServiceConnections.size)
++    }
++
++    @Test fun timeoutRestoresButtonsAndLateReleaseCannotTriggerShell() {
++        returnToHome(true)
++        lateinit var reply: (Boolean) -> Unit
++        endpoint { reply = it }
++        home.K0.isEnabled = false
++        HomePhoneSwitch.install(home)
++        home.L0.performClick()
++        main.idleFor(11, TimeUnit.SECONDS)
++        assertTrue(home.entries.isEmpty())
++        assertFalse(StartupRouter.androidOwnsConnection(home))
++        assertFalse(home.K0.isEnabled)
++        assertTrue(home.L0.isEnabled)
++        StartupRouter.clearReturn(home)
++        reply(true)
++        main.idle()
++        assertTrue(home.entries.isEmpty())
++        assertBoundOnlyToExistingService()
++    }
++
++    @Test fun aLateReplyCannotReopenAndroidAfterTimeout() {
++        returnToHome(true)
++        lateinit var reply: (Boolean) -> Unit
++        bind { reply = it }
++        main.idleFor(11, TimeUnit.SECONDS)
++        assertEquals(listOf(false), results)
++        reply(true)
++        main.idle()
++        assertEquals(listOf(false), results)
++        assertEquals(1, app.unboundServiceConnections.size)
++    }
++
++    @Test fun cancelledHoldCannotCloseADifferentSession() {
++        returnToHome(true)
++        app.setBindServiceCallsOnServiceConnectedDirectly(false)
++        bind { fail("hold was cancelled before binding completed") }
++        StartupRouter.clearReturn(home)
++        main.idle()
++        assertEquals(listOf(false), results)
++    }
++
++    @Test fun noHeldControllerIsNeverAnAcknowledgedRelease() {
++        returnToHome(true)
++        bind { EngineHostActivity.releaseHeldForAndroid(it) }
++        main.idle()
++        assertEquals(listOf(false), results)
++        assertNotNull(StartupRouter.heldToken(home))
++    }
++
++    @Test fun startupPreferenceAloneDoesNotBlockAnAppleCableOrManualEntry() {
++        home.getSharedPreferences("carmore_settings", 0).edit().putString("startup_mode", "android").apply()
++        val usb = Intent(UsbManager.ACTION_USB_DEVICE_ATTACHED).setClassName(home, "com.carmore.app.AppleUsbEntry")
++        assertFalse(AppleHandoff.blockUsbEntry(home, usb))
++        assertFalse(AppleHandoff.blockUsbEntry(home, Intent(home, EngineHostActivity::class.java)))
++    }
++
++    @Test fun quickTapAfterDisconnectCannotRaceAppleTeardownOrBindStoppedService() {
++        returnToHome(false)
++        HomePhoneSwitch.install(home)
++        val first = StartupRouter.markClosing(home)
++        main.idleFor(1, TimeUnit.SECONDS)
++        val second = StartupRouter.markClosing(home)
++        StartupRouter.closed(home, first)
++        home.L0.performClick()
++        assertTrue(home.entries.isEmpty())
++        assertTrue(home.calls.binds.isEmpty())
++        assertTrue(home.calls.starts.isEmpty())
++        StartupRouter.closed(home, second)
++        home.L0.performClick()
++        assertEquals(listOf(false to "android"), home.entries)
++    }
++}
+diff --git a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R116StartupTest.kt b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R116StartupTest.kt
+new file mode 100644
+index 0000000..5ec731f
+--- /dev/null
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R116StartupTest.kt
+@@ -0,0 +1,184 @@
++package com.carmore.app
++
++import android.app.Activity
++import android.app.ActivityManager
++import android.content.ComponentName
++import android.bluetooth.BluetoothAdapter
++import android.bluetooth.BluetoothDevice
++import android.content.ContentProvider
++import android.content.ContentValues
++import android.content.Intent
++import android.database.Cursor
++import android.net.Uri
++import android.os.Bundle
++import android.os.SystemClock
++import java.io.File
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.Robolectric
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.Shadows.shadowOf
++import org.robolectric.annotation.Config
++import org.robolectric.shadows.ShadowContentResolver
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [24, 29], manifest = Config.NONE)
++class R116StartupTest {
++    private val home = Robolectric.buildActivity(Activity::class.java, Intent(Intent.ACTION_MAIN))
++        .setup().windowFocusChanged(true).get()
++    private val prefs = home.getSharedPreferences("unified_mode", 0)
++
++    // The fixed shell is in the final APK only. Reproduce its mode provider's contract.
++    private val provider = object : ContentProvider() {
++        val selections = mutableListOf<String?>()
++        var deny = false
++        override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
++            val old = prefs.getString("mode", "")
++            val accepted = !deny && (old.isNullOrEmpty() || old == arg)
++            if (method == "select") {
++                selections.add(arg)
++                if (accepted) prefs.edit().putString("mode", arg).putString("last_mode", arg)
++                    .putString("stop_status", "running").commit()
++            }
++            if (method == "clear" && arg == old) prefs.edit().putString("mode", "").commit()
++            return Bundle().apply {
++                putString("mode", prefs.getString("mode", ""))
++                putBoolean("accepted", accepted)
++                putString("stop_status", prefs.getString("stop_status", "unknown"))
++            }
++        }
++        override fun onCreate() = true
++        override fun query(uri: Uri, p: Array<out String>?, s: String?, a: Array<out String>?, o: String?): Cursor? = null
++        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
++        override fun update(uri: Uri, v: ContentValues?, s: String?, a: Array<out String>?) = 0
++        override fun delete(uri: Uri, s: String?, a: Array<out String>?) = 0
++        override fun getType(uri: Uri): String? = null
++    }
++
++    init {
++        provider.attachInfo(home, null)
++        ShadowContentResolver.registerProviderInternal(home.packageName + ".mode", provider)
++        home.getSharedPreferences("carmore_settings", 0).edit().putString("startup_mode", "android").commit()
++    }
++
++    @Test fun androidColdStartLetsShellBindBeforeOpeningAndSelectsOnce() {
++        prefs.edit().putString("last_mode", "apple").commit()
++        StartupRouter.applyIfNeeded(home)
++        assertEquals(listOf("android"), provider.selections)
++        assertEquals("android", prefs.getString("mode", ""))
++        assertEquals(Intent.ACTION_MAIN, home.intent.action)
++        assertNull(shadowOf(home).nextStartedActivity)
++        StartupRouter.applyIfNeeded(home)
++        assertEquals(Intent.ACTION_MAIN, home.intent.action)
++        assertEquals(1, provider.selections.size)
++        assertNull(shadowOf(home).nextStartedActivity)
++    }
++
++    @Test fun refusalDoesNotOpenEitherPageOrFallBackToLastMode() {
++        prefs.edit().putString("last_mode", "apple").commit()
++        provider.deny = true
++        StartupRouter.applyIfNeeded(home)
++        assertNull(shadowOf(home).nextStartedActivity)
++        assertEquals(StartupRouter.RETURN_HOME, home.intent.action)
++        assertEquals(1, provider.selections.size)
++        assertTrue(HomeWirelessEntry.projectionRunning(home))
++    }
++
++    @Test fun pendingCarLifeBlocksHotspotAndChosenPhoneBeforeItsProcessExists() {
++        val phone = BluetoothAdapter.getDefaultAdapter().getRemoteDevice("00:11:22:33:44:55")
++        shadowOf(phone).setBondState(BluetoothDevice.BOND_BONDED)
++        val wireless = WirelessCarPlaySettings(enabled = true, preferredPhone = phone.address, launchOnBluetooth = true)
++        wireless.save(home)
++        StartupRouter.applyIfNeeded(home)
++        assertTrue(HomeWirelessEntry.projectionRunning(home))
++        assertTrue(AppleHandoff.blockUsbEntry(home, Intent(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED)))
++        assertFalse(AppleHandoff.blockUsbEntry(home, Intent(home, EngineHostActivity::class.java)))
++        CarPlayHomeBluetooth(home).onReceive(home,
++            Intent(BluetoothDevice.ACTION_ACL_CONNECTED).putExtra(BluetoothDevice.EXTRA_DEVICE, phone))
++        assertNull(shadowOf(home).nextStartedActivity)
++        assertEquals(wireless, WirelessCarPlaySettings.read(home))
++    }
++
++    @Test fun staleHoldFromDeadProcessCannotOverrideFreshLaunch() {
++        val now = SystemClock.elapsedRealtime()
++        File(home.filesDir, "carplay-home-return").writeText("$now,hold,${System.currentTimeMillis()},-1,987654")
++        StartupRouter.applyIfNeeded(home)
++        assertEquals(Intent.ACTION_MAIN, home.intent.action)
++        assertEquals("android", prefs.getString("mode", ""))
++        assertNull(shadowOf(home).nextStartedActivity)
++    }
++
++    @Test fun switchToAppleAfterForceStopDoesNotRestartDeadAndroidService() {
++        home.getSharedPreferences("carmore_settings", 0).edit().putString("startup_mode", "apple").commit()
++        prefs.edit().putString("mode", "android").putString("stop_status", "running").commit()
++        StartupRouter.applyIfNeeded(home)
++        assertEquals("", prefs.getString("mode", ""))
++        assertEquals(EngineHostActivity::class.java.name, shadowOf(home).nextStartedActivity?.component?.className)
++        assertNull(shadowOf(home).nextStartedActivity)
++    }
++
++    @Test fun manualReturnDisarmsOldShellShortcutWithoutChangingStartupChoice() {
++        prefs.edit().putString("last_mode", "apple").commit()
++        val entry = HomeWirelessEntry(home)
++        entry.install()
++        try {
++            assertTrue(prefs.getString("last_mode", "").isNullOrEmpty())
++            prefs.edit().putString("mode", "android").putString("last_mode", "android").commit()
++            prefs.edit().putString("mode", "").commit()
++            assertTrue(prefs.getString("last_mode", "").isNullOrEmpty())
++            assertEquals("android", home.getSharedPreferences("carmore_settings", 0).getString("startup_mode", ""))
++        } finally {
++            entry.onActivityDestroyed(home)
++        }
++    }
++
++    @Test fun explicitReturnAndHistoryDoNotAutostart() {
++        home.intent.action = StartupRouter.RETURN_HOME
++        StartupRouter.applyIfNeeded(home)
++        home.intent = Intent(Intent.ACTION_MAIN).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
++        StartupRouter.applyIfNeeded(home)
++        assertTrue(provider.selections.isEmpty())
++        assertNull(shadowOf(home).nextStartedActivity)
++    }
++
++    private val manager get() = shadowOf(home.getSystemService(ActivityManager::class.java)!!)
++
++    private fun runtime(suffix: String, service: String) = ActivityManager.RunningServiceInfo().also {
++        it.process = home.packageName + suffix
++        it.service = ComponentName(home, service)
++        it.uid = home.applicationInfo.uid
++        it.pid = 3527
++    }
++
++    @Test fun bootReceiverProcessAloneIsNotAnActiveProjection() {
++        val receiver = ActivityManager.RunningAppProcessInfo().apply {
++            processName = home.packageName + ":carlife"
++            uid = home.applicationInfo.uid
++            importance = ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
++        }
++        manager.setProcesses(listOf(receiver))
++        switchToAppleAfterForceStopDoesNotRestartDeadAndroidService()
++    }
++
++    @Test fun activeAndroidServiceWinsOverNewApplePreference() {
++        home.getSharedPreferences("carmore_settings", 0).edit().putString("startup_mode", "apple").commit()
++        prefs.edit().putString("mode", "android").putString("stop_status", "running").commit()
++        manager.setServices(listOf(runtime(":carlife", "com.unifiedconnect.app.AndroidRuntimeService")))
++        StartupRouter.applyIfNeeded(home)
++        assertEquals("android", prefs.getString("mode", ""))
++        assertEquals(Intent.ACTION_MAIN, home.intent.action)
++        assertNull(shadowOf(home).nextStartedActivity)
++    }
++
++    @Test fun runningCarPlayCannotBePreemptedByAndroidAutostart() {
++        manager.setServices(listOf(runtime(":diplay", "com.carmore.app.EngineKeepAliveService")))
++        StartupRouter.applyIfNeeded(home)
++        assertTrue(provider.selections.isEmpty())
++        assertNull(shadowOf(home).nextStartedActivity)
++    }
++
++    @Test fun aChoiceForNextLaunchDoesNotDisableThisHomeVisit() {
++        assertFalse(HomeWirelessEntry.projectionRunning(home))
++    }
++}
+diff --git a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R33BluetoothTest.kt b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R33BluetoothTest.kt
+index 18e1821..df68a94 100644
+--- a/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R33BluetoothTest.kt
++++ b/DiPlay-engine/enginehost/src/test/java/com/carmore/app/R33BluetoothTest.kt
+@@ -129,7 +129,7 @@ class R37HomeTest {
+
+     @Test fun startupHasOneOwnerAndNeverOverridesExplicitShellNavigation() {
+         for ((mode, target) in listOf("home" to null, "apple" to EngineHostActivity::class.java.name,
+-            "android" to "com.baidu.carlifevehicle.CarlifeActivity", "unknown" to null)) {
++            "android" to null, "unknown" to null)) {
+             val a = home()
+             choose(a, mode)
+             StartupRouter.applyIfNeeded(a)
+diff --git a/src/scripts/SignCarMore.java b/src/scripts/SignCarMore.java
+index f5ea8b5..e08ddfe 100644
+--- a/src/scripts/SignCarMore.java
++++ b/src/scripts/SignCarMore.java
+@@ -10,8 +10,8 @@ public final class SignCarMore {
+     private static final String R18 = "f2a67a4ef1298302c6a080773b66739b10291be2d949b7698c987af0a5f1a535";
+     private static final String TOOL_HASH = "3716d9311e55d2b0918a2fd9d54ba9e406c5f6abeea700b287f11259bc163dec";
+     private static final Path TOOL = Paths.get("tools", "apksigner.jar");
+-    private static final Path INPUT = Paths.get("tools", "CarMore-115.unsigned");
+-    private static final Path OUTPUT = Paths.get("CarMore-V1.2-R1-Release.apk");
++    private static final Path INPUT = Paths.get("tools", "CarMore-116.unsigned");
++    private static final Path OUTPUT = Paths.get("CarMore-V1.2-R2-Release.apk");
+
+     private static void check(Path path, String expected) throws Exception {
+         byte[] digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path));
+diff --git a/src/scripts/patch_p57rc.py b/src/scripts/patch_p57rc.py
+index 18ecb71..a975204 100644
+--- a/src/scripts/patch_p57rc.py
++++ b/src/scripts/patch_p57rc.py
+@@ -73,10 +73,10 @@ def patch_manifest(resources):
+         '    <usb-device vendor-id="1452" />\n</resources>\n', encoding="utf-8",
+     )
+     config = resources / "apktool.yml"
+-    edit(config, lambda text: replace(text, "versionCode: 101", "versionCode: 115"))
+-    edit(config, lambda text: replace(text, "versionName: v1.1", "versionName: V1.2 R1"))
+-    root.set(ANDROID + "versionCode", "115")
+-    root.set(ANDROID + "versionName", "V1.2 R1")
++    edit(config, lambda text: replace(text, "versionCode: 101", "versionCode: 116"))
++    edit(config, lambda text: replace(text, "versionName: v1.1", "versionName: V1.2 R2"))
++    root.set(ANDROID + "versionCode", "116")
++    root.set(ANDROID + "versionName", "V1.2 R2")
+     tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+
+
+@@ -169,7 +169,7 @@ def verify_manifest(apk):
+         usb_filter, _ = parse_axml(archive.read(USB_RESOURCE))
+     manifest_attrs = attrs(manifest)
+     if (manifest_attrs["package"], manifest_attrs["versionCode"], manifest_attrs["versionName"]) != (
+-        "com.unifiedconnect.app", "115", "V1.2 R1",
++        "com.unifiedconnect.app", "116", "V1.2 R2",
+     ):
+         raise ValueError("patched APK has unexpected package or version fields")
+     permission = manifest_attrs["package"] + ".USB_PERMISSION_RESULT"
+diff --git a/src/scripts/update_r32_engine.py b/src/scripts/update_r32_engine.py
+index 1b0d7c7..5a8d838 100644
+--- a/src/scripts/update_r32_engine.py
++++ b/src/scripts/update_r32_engine.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Prepare an unsigned 115 test build only from the pinned signed 103 and matching engines."""
++"""Prepare an unsigned 116 test build only from the pinned signed 103 and matching engines."""
+ import argparse
+ import hashlib
+ import struct
+@@ -15,8 +15,8 @@ from patch_p57rc import engine_outputs, verify_dex, verify_manifest
+ R32 = "780f596b05bf07e955315716aaeb4cfcbedfd4fced229ab650272110d2acaded"
+ R18 = "f2a67a4ef1298302c6a080773b66739b10291be2d949b7698c987af0a5f1a535"
+ MANIFEST = "AndroidManifest.xml"
+-VERSION_CODE = 115
+-VERSION_NAME = "V1.2 R1"
++VERSION_CODE = 116
++VERSION_NAME = "V1.2 R2"
+
+
+ def version_only(data):
+@@ -91,7 +91,7 @@ def build(base, old_engine, new_engine, output, apksigner="apksigner", zipalign=
+         root, _ = parse_axml(engine.read(MANIFEST))
+         attrs = {k: v for _, k, v, _ in root["attrs"]}
+         if (attrs["versionName"], attrs["versionCode"]) != (VERSION_NAME, str(VERSION_CODE)):
+-            raise ValueError("expected V1.2 R1 release engine")
++            raise ValueError("expected V1.2 R2 release engine")
+     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+         raw, aligned = Path(temp) / "raw.apk", Path(temp) / "aligned.apk"
+         with ZipFile(base) as original, ZipFile(raw, "w") as target:
+@@ -114,7 +114,7 @@ def build(base, old_engine, new_engine, output, apksigner="apksigner", zipalign=
+                 if result.read(name) != (replace[name] if name in replace else original.read(name)):
+                     raise ValueError("mismatch: " + name)
+         aligned.rename(output)
+-        print("Verified", len(names) - 2, "unchanged entries. Unsigned V1.2 R1 requires local R18 signing.")
++        print("Verified", len(names) - 2, "unchanged entries. Unsigned V1.2 R2 requires local R18 signing.")
+
+
+ if __name__ == "__main__":

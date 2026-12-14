@@ -1,6 +1,15 @@
 # CarMore 优化记录
 
-[下载本版](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.2-R1) · [安装与使用](INSTALL.md) · [已知问题](KNOWN_ISSUES.md)
+[下载本版](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.2-R2) · [安装与使用](INSTALL.md) · [已知问题](KNOWN_ISSUES.md)
+
+## V1.2 R2（116） · 2026-12-14
+
+- 修复选择安卓手机后，彻底关闭应用再打开仍可能退回首页的问题。启动选项保存成功后才关闭选择框，安卓端等连接服务就绪再打开页面。
+- 点「切换手机」可以留在首页，保留下次启动的选择。安卓准备和投屏时，限制苹果端自动切网、蓝牙自动跳转和 USB 自动进入。苹果后台保持时先等旧连接释放，再手动切换到安卓。
+- 保留原签名、原 CarLife 有线通信、无线 CarPlay 音乐、蓝牙握手重连和 115 的声音设置。车主复测确认本版 CarLife USB 直连正常。
+- 3,852 项自动化测试通过。模拟器验证了从 115 升级及强行停止后手动重开。系统上电自启、两部手机同时到达和休眠后重连仍需按车型验证。
+
+[本版说明](docs/V1.2-R2/RELEASE.md) · [复现整包](docs/V1.2-R2/BUILD.md) · [下载 V1.2 R2](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.2-R2)
 
 ## V1.2 R1（115） · 2026-12-14
 

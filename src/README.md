@@ -1,10 +1,12 @@
-# V1.2 R1（115）源码入口
+# V1.2 R2（116）源码入口
 
-在线查看 [Android 工程](../source/DiPlay-engine) 和[合包工具](../source/src/scripts)，或下载 [V1.2 R1 引擎源码及合包工具](../delivery/V1.2-R1/CarMore-engine-source-V1.2-R1.zip)。构建步骤见[项目交接单](../项目交接单.md)。当前版的合包入口为 `source/src/scripts/update_r32_engine.py`，本目录下的旧版脚本仅供历史复现。
+在线查看 [Android 工程](../source/DiPlay-engine) 和[合包工具](../source/src/scripts)，或下载 [V1.2 R2 引擎源码及合包工具](../delivery/V1.2-R2/CarMore-engine-source-V1.2-R2.zip)。构建步骤见[项目交接单](../项目交接单.md)。当前版的合包入口为 `source/src/scripts/update_r32_engine.py`，本目录下的旧版脚本仅供历史复现。
+
+[从两份源码包复现 116](../docs/V1.2-R2/BUILD.md)
 
 ## 小文件查看改动
 
-V1.2 R1 源码已包含下列修改，无需再打补丁。若手头是仓库的 [114 完整源码](../delivery/R43/CarMore-engine-source-R43.zip)，只需应用最后一个补丁。从 [109 源码](../delivery/R38/CarMore-engine-source-R38.zip) 开始时，依次应用最后六个补丁。从 [106 源码](../delivery/R35/CarMore-engine-source-R35.zip) 开始时，依次应用九个补丁。在源码解压根目录依次运行 `git apply --check` 和 `git apply`，每次指定对应补丁的绝对路径。补丁只更新引擎、测试和构建脚本，校验表请使用新版源码包中的文件。
+116 已包含下列修改。如需从旧源码对照，请从起点那一行开始，顺序应用到 116。已有 [115 源码](../delivery/V1.2-R1/CarMore-engine-source-V1.2-R1.zip)只需最后一个补丁，已有 [114 源码](../delivery/R43/CarMore-engine-source-R43.zip)需要最后两个补丁。在源码解压根目录依次运行 `git apply --check` 和 `git apply`，每次指定对应补丁的绝对路径。补丁只更新引擎、测试和构建脚本，校验表请使用新版源码包中的文件。
 
 | 起点 | 目标 | 补丁 |
 | --- | --- | --- |
@@ -17,6 +19,7 @@ V1.2 R1 源码已包含下列修改，无需再打补丁。若手头是仓库的
 | 112 | 113 | [暂停隔离、声音选择框与无线音乐](patches/CarMore-R42-from-R41.patch) |
 | 113 | 114 | [语音格式协商与车机配置检查](patches/CarMore-R43-from-R42.patch) |
 | 114 | 115 | [V1.2 R1 语音打断、导航压低音乐与版本更新](patches/CarMore-V1.2-R1-from-R43.patch) |
+| 115 | 116 | [V1.2 R2 启动记忆、安卓与苹果入口协调和回归测试](patches/CarMore-V1.2-R2-from-R1.patch) |
 
 [R35 累积补丁](patches/CarMore-R35-from-R32.patch) 单独用于从 103 恢复到 106。R33、R34 和 R35 累积补丁各自以 103 为起点，不能叠加。
 
