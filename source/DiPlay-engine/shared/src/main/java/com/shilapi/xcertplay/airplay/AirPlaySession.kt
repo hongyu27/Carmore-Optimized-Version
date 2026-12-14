@@ -37,6 +37,9 @@ enum class WirelessNetworkEvent {
     CONTROL_FOUND, CONTROL_REACHED, CONTROL_ACCEPTED, CONTROL_REFUSED, CONTROL_NO_REPLY,
 }
 
+/** Only coarse activity flags are forwarded, never peer metadata or names. */
+enum class CarPlayAudioSignal { SESSION, CALL, CALL_MODE, SPEECH, PROMPT, USER_MEDIA_KEY }
+
 /** Session lifecycle and command callbacks for the driver/UI layer. */
 interface AirPlaySessionListener {
     fun onConnectionStep(step: ConnectionStep) {}
@@ -54,6 +57,7 @@ interface AirPlaySessionListener {
     /** Fixed route events only. Never forward a peer-provided string or plist. */
     fun onAudioRouteDiagnostic(session: AirPlaySession, event: String) {}
     fun onMainAudioAvailableToRelease(session: AirPlaySession) {}
+    fun onAudioSignal(session: AirPlaySession, signal: CarPlayAudioSignal, active: Boolean) {}
     /** Video in car: a playback message on a remote control session (X-Apple-StreamID). */
     fun onRemoteControlMessage(session: AirPlaySession, streamId: Long, message: Map<String, Any?>) {}
     /** Video in car: requestUI "videoplayback:", the iPhone asks the car to show its video player. */
@@ -447,8 +451,14 @@ class AirPlaySession(
         sendHidReport(AirPlayHid.KNOB_HID_UID, AirPlayHid.knobReport(AirPlayKnobState(select = down)))
 
     fun sendMedia(index: Int) {
-        sendHidReport(AirPlayHid.MEDIA_HID_UID, AirPlayHid.mediaReport(index))
-        sendHidReport(AirPlayHid.MEDIA_HID_UID, AirPlayHid.mediaReport(0))
+        sendMediaPress(index)
+    }
+
+    internal fun sendMediaPress(index: Int): Boolean {
+        if (closed.get()) return false
+        val pressed = sendHidReport(AirPlayHid.MEDIA_HID_UID, AirPlayHid.mediaReport(index))
+        val released = sendHidReport(AirPlayHid.MEDIA_HID_UID, AirPlayHid.mediaReport(0))
+        return pressed && released
     }
 
     fun sendTelephony(index: Int) {
@@ -876,12 +886,41 @@ class AirPlaySession(
         mainAudioBusy = activeStreams.any { it in MAIN_AUDIO_TYPES }
     }
 
+    private fun audioSignal(signal: CarPlayAudioSignal, active: Boolean) {
+        // A host-side mixer must never be able to tear down the transport.
+        runCatching { listener.onAudioSignal(this, signal, active) }
+    }
+
+    // The conservative unknown-state rule used for releasing a route is NOT evidence of a call.
+    // Only publish unambiguous, known values to the mixer.
+    private fun confirmedActivity(state: Map<*, *>, speech: Boolean): Boolean? {
+        val flags = mutableSetOf<Boolean>()
+        if ("entity" in state) flags += when (state["entity"]) {
+            0L -> false
+            1L, 2L -> true
+            else -> return null
+        }
+        if ("state" in state) flags += when (state["state"]) {
+            false, 0L -> false
+            true, 1L -> true
+            else -> return null
+        }
+        if (speech && "speechMode" in state) flags += when ((state["speechMode"] as? Number)?.toDouble()) {
+            -1.0 -> false
+            1.0, 2.0 -> true
+            else -> return null
+        }
+        return flags.singleOrNull()
+    }
+
     private fun observeAudioMode(params: Map<String, Any?>) {
         val modes = params["modes"] as? Map<*, *> ?: params
         val resources = modes["resources"] as? List<*>
         val audio = resources?.filter { (it as? Map<*, *>)?.get("resourceID") == 2L }.orEmpty()
         val states = modes["appStates"] as? List<*>
         var report: String? = null
+        var phone: Boolean? = null
+        var speech: Boolean? = null
         synchronized(audioRouteLock) {
             // Partial updates must not clear an ongoing call or speech session.
             for (entry in states.orEmpty()) {
@@ -895,8 +934,12 @@ class AirPlaySession(
                     1L -> {
                         val mode = (state["speechMode"] as? Number)?.toDouble()
                         speechActive = active || if ("speechMode" in state) mode != -1.0 else missing
+                        speech = confirmedActivity(state, true)
                     }
-                    2L -> callActive = active || missing
+                    2L -> {
+                        callActive = active || missing
+                        phone = confirmedActivity(state, false)
+                    }
                 }
             }
             if (audio.isNotEmpty()) {
@@ -910,6 +953,8 @@ class AirPlaySession(
             }
         }
         report?.let(::audioRouteEvent)
+        phone?.let { audioSignal(CarPlayAudioSignal.CALL_MODE, it) }
+        speech?.let { audioSignal(CarPlayAudioSignal.SPEECH, it) }
         notifyAudioAvailable()
     }
 
@@ -931,8 +976,11 @@ class AirPlaySession(
         }
         when (type) {
             "modesChanged" -> observeAudioMode(params)
-            "duckAudio" -> media.onAudioDuck(this, true)
-            "unduckAudio" -> media.onAudioDuck(this, false)
+            "duckAudio", "unduckAudio" -> {
+                val duck = type == "duckAudio"
+                media.onAudioDuck(this, duck)
+                audioSignal(CarPlayAudioSignal.PROMPT, duck)
+            }
         }
         if (type == "requestUI" && string(params["url"]) == VideoInCar.UI_URL) {
             listener.onVideoPlaybackUiRequested(this)
@@ -1117,8 +1165,10 @@ class AirPlaySession(
                     }
                     if (message.method == "POST" && message.path.endsWith("/command")) {
                         val body = runCatching { asMap(BplistCodec.decode(message.body)) }.getOrNull()
-                        if (body?.get("type") == "modesChanged") {
-                            asMap(body["params"])?.let(::observeAudioMode)
+                        when (val type = body?.get("type")) {
+                            "modesChanged" -> asMap(body["params"])?.let(::observeAudioMode)
+                            "duckAudio", "unduckAudio" ->
+                                audioSignal(CarPlayAudioSignal.PROMPT, type == "duckAudio")
                         }
                     }
                 }

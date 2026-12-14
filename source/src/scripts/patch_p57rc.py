@@ -73,10 +73,10 @@ def patch_manifest(resources):
         '    <usb-device vendor-id="1452" />\n</resources>\n', encoding="utf-8",
     )
     config = resources / "apktool.yml"
-    edit(config, lambda text: replace(text, "versionCode: 101", "versionCode: 114"))
-    edit(config, lambda text: replace(text, "versionName: v1.1", "versionName: v1.1-R43"))
-    root.set(ANDROID + "versionCode", "114")
-    root.set(ANDROID + "versionName", "v1.1-R43")
+    edit(config, lambda text: replace(text, "versionCode: 101", "versionCode: 115"))
+    edit(config, lambda text: replace(text, "versionName: v1.1", "versionName: V1.2 R1"))
+    root.set(ANDROID + "versionCode", "115")
+    root.set(ANDROID + "versionName", "V1.2 R1")
     tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
 
 
@@ -169,7 +169,7 @@ def verify_manifest(apk):
         usb_filter, _ = parse_axml(archive.read(USB_RESOURCE))
     manifest_attrs = attrs(manifest)
     if (manifest_attrs["package"], manifest_attrs["versionCode"], manifest_attrs["versionName"]) != (
-        "com.unifiedconnect.app", "114", "v1.1-R43",
+        "com.unifiedconnect.app", "115", "V1.2 R1",
     ):
         raise ValueError("patched APK has unexpected package or version fields")
     permission = manifest_attrs["package"] + ".USB_PERMISSION_RESULT"

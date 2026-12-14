@@ -902,6 +902,11 @@ class EngineHostActivity : Activity() {
                 { event -> CarPlayDiagnostics.event(app, event) },
             )
         }
+        if (!audio.useCarBluetooth && audio.choice != WirelessSound.BLUETOOTH) {
+            bindProjectionAudio(carPlay, mediaSink, NavigationDucking.read(app)) { event ->
+                CarPlayDiagnostics.event(app, "audio mix=$event")
+            }
+        }
         if (wireless) observeMusic(playback, id)
         carPlay.musicProjectionVisible = resumedForMusic
         carPlay.playbackListener = { playing ->

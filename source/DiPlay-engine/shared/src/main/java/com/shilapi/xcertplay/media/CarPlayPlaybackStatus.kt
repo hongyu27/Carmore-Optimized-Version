@@ -27,12 +27,18 @@ class CarPlayPlaybackStatus {
 
     val playing: Boolean get() = nowPlaying.playing
 
+    // Keep the existing Boolean semantics for Bluetooth and UI observers. A stop or seek is not
+    // an acknowledgement of a pause sent for a call.
+    @Volatile internal var playbackCode: Int? = null
+        private set
+
     /** The complete new retained state when this frame changed it, otherwise null. */
     fun acceptUpdate(frame: Iap2Frame): CarPlayNowPlaying? {
         if (frame.messageId != NOW_PLAYING_UPDATE) return null
         val body = runCatching { Iap2BodyReader.of(frame) }.getOrNull() ?: return null
         val media = runCatching { body.optionalGroup(MEDIA_ITEM) }.getOrNull()
         val playback = runCatching { body.optionalGroup(PLAYBACK) }.getOrNull()
+        if (playback?.has(STATUS) == true) playbackCode = runCatching { playback.u8(STATUS) }.getOrNull()
         val previous = nowPlaying
         val next = previous.copy(
             title = media.updatedString(TITLE, previous.title),
@@ -58,6 +64,7 @@ class CarPlayPlaybackStatus {
 
     /** The session ended: nothing plays any more. */
     fun clear(): Boolean? {
+        playbackCode = null
         if (!playing) return null
         nowPlaying = nowPlaying.copy(playing = false)
         return false
@@ -65,6 +72,7 @@ class CarPlayPlaybackStatus {
 
     /** Clears all retained metadata at the end of a CarPlay session. */
     fun clearAll(): CarPlayNowPlaying? {
+        playbackCode = null
         if (nowPlaying == CarPlayNowPlaying()) return null
         nowPlaying = CarPlayNowPlaying()
         return nowPlaying

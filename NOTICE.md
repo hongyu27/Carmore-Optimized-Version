@@ -1,6 +1,6 @@
 # 声明与第三方许可
 
-当前 114 的 [修改版 DiPlay 引擎源码及构建脚本](delivery/R43/CarMore-engine-source-R43.zip) 随应用提供。DiPlay 引擎及其衍生修改沿用 GPL-3.0，适用范围包括补丁中的引擎修改。CarMore 外壳与 CarLife 的权利归属见下文。独立编写的项目文档与工具适用仓库 LICENSE。
+当前 V1.2 R1（115）的 [修改版 DiPlay 引擎源码及构建脚本](delivery/V1.2-R1/CarMore-engine-source-V1.2-R1.zip) 随应用提供。DiPlay 引擎及其衍生修改沿用 GPL-3.0，适用范围包括补丁中的引擎修改。CarMore 外壳与 CarLife 的权利归属见下文。独立编写的项目文档与工具适用仓库 LICENSE。
 
 R32 的修改版 DiPlay 引擎源码随 [R32 交付包](delivery/CarMore-R32-download.zip) 分发，沿用 GPL-3.0。下文的 apk 目录和 0.2.22 修改记录对应历史 v1.0。
 

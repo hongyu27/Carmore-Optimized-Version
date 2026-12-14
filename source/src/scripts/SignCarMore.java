@@ -10,8 +10,8 @@ public final class SignCarMore {
     private static final String R18 = "f2a67a4ef1298302c6a080773b66739b10291be2d949b7698c987af0a5f1a535";
     private static final String TOOL_HASH = "3716d9311e55d2b0918a2fd9d54ba9e406c5f6abeea700b287f11259bc163dec";
     private static final Path TOOL = Paths.get("tools", "apksigner.jar");
-    private static final Path INPUT = Paths.get("tools", "CarMore-111.unsigned");
-    private static final Path OUTPUT = Paths.get("CarMore-v1.1-R40-Release.apk");
+    private static final Path INPUT = Paths.get("tools", "CarMore-115.unsigned");
+    private static final Path OUTPUT = Paths.get("CarMore-V1.2-R1-Release.apk");
 
     private static void check(Path path, String expected) throws Exception {
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path));

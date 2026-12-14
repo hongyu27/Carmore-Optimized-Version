@@ -13,6 +13,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import com.shilapi.xcertplay.airplay.AudioCodecKind
@@ -46,7 +47,12 @@ internal class AudioFocusCoordinator(
     private val muteMediaOnTransientLoss: Boolean = true,
     private val report: (String) -> Unit = {},
 ) {
-    private data class Entry(val channel: AudioChannel, val attributes: AudioAttributes, var appliedVolume: Float = FULL_VOLUME)
+    private data class Entry(
+        val channel: AudioChannel,
+        val attributes: AudioAttributes,
+        val music: Boolean = false,
+        var appliedVolume: Float = FULL_VOLUME,
+    )
 
     private val manager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val active = LinkedHashMap<AudioTrack, Entry>()
@@ -55,6 +61,16 @@ internal class AudioFocusCoordinator(
     // Opt in only for a projection that owns the music route for its lifetime.
     private var betweenTracks: Entry? = null
     private var mediaVolume = FULL_VOLUME
+    private var mixEnabled = false
+    private var musicGain = FULL_VOLUME
+    private var targetGain = FULL_VOLUME
+    private val mixHandler by lazy { Handler(Looper.getMainLooper()) }
+    private var ramp: Runnable? = null
+    private val guidanceTracks = mutableSetOf<AudioTrack>()
+    @Volatile var muteNavigation = false
+        private set
+    @Volatile var sharedMuted = false
+        private set
     private var closed = false
     private var focusGeneration = 0L
     private var currentListener = listenerFor(focusGeneration)
@@ -106,16 +122,80 @@ internal class AudioFocusCoordinator(
     }
 
     @Synchronized
-    fun acquire(track: AudioTrack, channel: AudioChannel, attributes: AudioAttributes) {
-        if (closed || !enabled || manager == null || channel == AudioChannel.NAVIGATION) return
-        active[track] = Entry(channel, attributes)
-        refreshRequest()
+    fun acquire(
+        track: AudioTrack, channel: AudioChannel, attributes: AudioAttributes,
+        music: Boolean = channel == AudioChannel.MEDIA,
+    ) {
+        if (closed || channel == AudioChannel.NAVIGATION) return
+        // USB can mix its own music without ever asking Android for focus.
+        if ((!enabled || manager == null) && !(mixEnabled && music)) return
+        active[track] = Entry(channel, attributes, music)
+        if (enabled && manager != null) refreshRequest()
         applyMediaVolume(track, active.getValue(track))
     }
 
     @Synchronized
+    fun registerGuidance(track: AudioTrack) {
+        if (closed || !mixEnabled) return
+        guidanceTracks.add(track)
+        if (muteNavigation) setVolume(track, 0f)
+    }
+
+    @Synchronized
     fun release(track: AudioTrack) {
-        if (active.remove(track) != null) refreshRequest()
+        guidanceTracks.remove(track)
+        if (active.remove(track) != null && enabled && manager != null) refreshRequest()
+    }
+
+    @Synchronized
+    fun setSharedGuidanceMuted(mute: Boolean) {
+        if (mixEnabled && !closed) sharedMuted = mute
+    }
+
+    /** The prompt owns a separate gain, including across song changes and Android focus callbacks. */
+    @Synchronized
+    fun setCarPlayMix(gain: Float, mute: Boolean, rampMillis: Long) {
+        if (closed || !gain.isFinite()) return
+        mixEnabled = true
+        if (!mute) sharedMuted = false
+        if (muteNavigation != mute) {
+            muteNavigation = mute
+            // Catch the short tail already queued on the guidance track.
+            guidanceTracks.forEach { setVolume(it, if (mute) 0f else FULL_VOLUME) }
+        }
+        val target = gain.coerceIn(0f, FULL_VOLUME)
+        if (ramp != null && target == targetGain && rampMillis > 0) return
+        ramp?.let(mixHandler::removeCallbacks)
+        ramp = null
+        targetGain = target
+        if (rampMillis <= 0 || target == musicGain) {
+            applyMix(target)
+            return
+        }
+        val start = SystemClock.uptimeMillis()
+        val from = musicGain
+        val task = object : Runnable {
+            override fun run() {
+                synchronized(this@AudioFocusCoordinator) {
+                    if (ramp !== this) return
+                    val elapsed = SystemClock.uptimeMillis() - start
+                    if (elapsed >= rampMillis) {
+                        ramp = null
+                        applyMix(target)
+                    } else {
+                        applyMix(from + (target - from) * (elapsed.toFloat() / rampMillis))
+                        mixHandler.postDelayed(this, minOf(MIX_TICK_MS, rampMillis - elapsed))
+                    }
+                }
+            }
+        }
+        ramp = task
+        mixHandler.postDelayed(task, minOf(MIX_TICK_MS, rampMillis))
+    }
+
+    private fun applyMix(gain: Float) {
+        musicGain = gain
+        active.forEach { (track, entry) -> applyMediaVolume(track, entry) }
     }
 
     fun onExternalFocusChange(change: Int) {
@@ -127,6 +207,10 @@ internal class AudioFocusCoordinator(
     fun close() {
         if (closed) return
         closed = true
+        ramp?.let(mixHandler::removeCallbacks)
+        ramp = null
+        sharedMuted = false
+        guidanceTracks.clear()
         active.clear()
         betweenTracks = null
         refreshRequest()
@@ -176,10 +260,13 @@ internal class AudioFocusCoordinator(
     private fun applyMediaVolume(track: AudioTrack, entry: Entry) {
         // Telephony and assistant speech remain audible, and navigation never enters this map.
         // This changes only the renderer's relative gain, never Android's user stream volume.
-        if (entry.channel != AudioChannel.MEDIA || entry.appliedVolume == mediaVolume) return
-        val applied = runCatching { track.setStereoVolume(mediaVolume, mediaVolume) == AudioTrack.SUCCESS }.getOrDefault(false)
-        if (applied) entry.appliedVolume = mediaVolume
+        if (entry.channel != AudioChannel.MEDIA || (mixEnabled && !entry.music)) return
+        val volume = minOf(mediaVolume, musicGain)
+        if (entry.appliedVolume != volume && setVolume(track, volume)) entry.appliedVolume = volume
     }
+
+    private fun setVolume(track: AudioTrack, volume: Float) =
+        runCatching { track.setStereoVolume(volume, volume) == AudioTrack.SUCCESS }.getOrDefault(false)
 
     private fun AudioChannel.focusPriority(): Int = when (this) {
         AudioChannel.MEDIA -> 3
@@ -192,6 +279,7 @@ internal class AudioFocusCoordinator(
         const val TAG = "DiPlay-AudioFocus"
         const val FULL_VOLUME = 1f
         const val DUCKED_VOLUME = 0.2f
+        const val MIX_TICK_MS = 16L
     }
 }
 
@@ -266,6 +354,21 @@ class AndroidMediaSink(
 
     override fun onAudioDuck(ducked: Boolean) {
         if (ducked) navigationPromptFocus.onDuck() else navigationPromptFocus.onUnduck()
+    }
+
+    /** Enable before the first stream, including on USB. Never changes Android's stream volume. */
+    fun setCarPlayMix(musicGain: Float, muteNavigation: Boolean, rampMillis: Long) =
+        audioFocusCoordinator.setCarPlayMix(musicGain, muteNavigation, rampMillis)
+
+    /** Only the host knows when the main/default stream is confirmed guidance during a call. */
+    fun setSharedGuidanceMuted(mute: Boolean) = audioFocusCoordinator.setSharedGuidanceMuted(mute)
+
+    /** Stream edges and non-music activity, delivered on the existing audio workers. */
+    @Volatile var onCarPlayAudioActivity: ((AudioStreamId, Boolean) -> Unit)? = null
+
+    private fun audioActivity(id: AudioStreamId, active: Boolean) {
+        val listener = onCarPlayAudioActivity ?: return
+        runCatching { listener(id, active) }
     }
 
     /** Keep a single music route across track changes, without changing Bluetooth or sending keys. */
@@ -555,7 +658,16 @@ class AndroidMediaSink(
     }
 
     override fun onAudioStarted(id: AudioStreamId, format: AudioFormat, firstSample: Int) {
-        audioRenderer(id, format).start()
+        val renderer = audioRenderer(id, format)
+        // The phone may open either default channel with silence well before the first prompt.
+        val waitForSignal = format.payloadType in 100..101 && format.isDefaultOrCompatibility()
+        if (onCarPlayAudioActivity != null && format.audioType != "media") {
+            renderer.activity = CarPlayAudioPulse(format.audioType, waitForSignal) {
+                if (audioRenderers[id] === renderer) audioActivity(id, true)
+            }
+        }
+        renderer.start()
+        if (!waitForSignal) audioActivity(id, true)
         if (format.audioType == "media") updateMediaAudio(id, true)
     }
 
@@ -564,10 +676,13 @@ class AndroidMediaSink(
     }
 
     override fun onAudioStopped(id: AudioStreamId) {
-        synchronized(this) {
-            audioRenderers.remove(id)?.close()
+        val stopped = synchronized(this) {
+            val renderer = audioRenderers.remove(id)
+            renderer?.close()
             callEchoReferences.remove(id)
+            renderer != null
         }
+        if (stopped) audioActivity(id, false)
         updateMediaAudio(id, false)
     }
 
@@ -680,6 +795,7 @@ class AndroidMediaSink(
     }
 
     fun close() {
+        onCarPlayAudioActivity = null
         AmbientMusicController.closeSink(ambientSinkToken)
         synchronized(videoOwnershipLock) {
             videoClosed = true
@@ -1780,6 +1896,55 @@ private fun MediaFormat.intOrNull(key: String): Int? =
         }
     }
 
+/** Calls and Siri can be quiet while listening. Prompt streams can stay open sending silence. */
+internal class CarPlayAudioPulse(
+    audioType: String,
+    waitForSignal: Boolean = false,
+    private val notifyActive: () -> Unit,
+) {
+    private val priorityVoice = audioType == "telephony" || audioType == "speechrecognition"
+    private var nextPulse = if (waitForSignal) 0L else SystemClock.uptimeMillis() + INTERVAL_MS
+
+    fun onPacket() {
+        if (priorityVoice) {
+            val now = SystemClock.uptimeMillis()
+            if (now >= nextPulse) pulse(now)
+        }
+    }
+
+    fun onPcm(data: ByteArray, offset: Int, length: Int) {
+        if (priorityVoice) return
+        val now = SystemClock.uptimeMillis()
+        if (now < nextPulse) return
+        // Check decoded PCM before local muting. Ignore zero padding and codec noise below -60 dBFS.
+        var pos = offset
+        while (pos + 1 < offset + length) {
+            val sample = (data[pos + 1].toInt() shl 8) or (data[pos].toInt() and 0xff)
+            if (sample !in -32..32) {
+                pulse(now)
+                return
+            }
+            pos += 2
+        }
+    }
+
+    private fun pulse(now: Long) {
+        nextPulse = now + INTERVAL_MS
+        notifyActive()
+    }
+
+    private companion object { const val INTERVAL_MS = 150L }
+}
+
+private fun AudioFormat.isDefaultOrCompatibility() = audioType == "default" || audioType == "compatibility"
+
+/** Ordinary navigation muting never applies to main/default, alerts or unclassified sounds. */
+internal fun AudioFormat.isCarPlayGuidance(): Boolean = when (audioType) {
+    "navigation", "guidance" -> true
+    "default", "compatibility" -> payloadType == 101
+    else -> false
+}
+
 /** Decodes AAC-LC/Opus to PCM and plays it, or plays wired LPCM directly. */
 private class AudioRenderer(
     val format: AudioFormat,
@@ -1804,6 +1969,9 @@ private class AudioRenderer(
 
     private var trackAttributes: AudioAttributes? = null
     private var mappedChannel: AudioChannel? = null
+    private val guidance = format.isCarPlayGuidance()
+    private val sharedVoice = format.payloadType == 100 && format.isDefaultOrCompatibility()
+    @Volatile var activity: CarPlayAudioPulse? = null
     private val navigationPlaybackToken = NavigationPlayback.open()
     private var actualLegacyStreamType: Int? = null
     private val queue = LinkedBlockingQueue<AudioPacket>(MAX_QUEUED_PACKETS)
@@ -1881,6 +2049,7 @@ private class AudioRenderer(
     fun submit(rtp: ByteArray, sample: Int) {
         val now = System.nanoTime()
         if (started) {
+            activity?.onPacket()
             packetsReceived.incrementAndGet()
             val previous = lastArrivalNs.getAndSet(now)
             if (previous != 0L) maxArrivalGapMs.accumulateAndGet((now - previous) / 1_000_000L, ::maxOf)
@@ -1916,6 +2085,7 @@ private class AudioRenderer(
 
     override fun close() {
         AmbientMusicController.closeRenderer(ambientRendererToken)
+        activity = null
         running = false
         NavigationPlayback.close(navigationPlaybackToken)
         thread.interrupt()
@@ -2150,6 +2320,11 @@ private class AudioRenderer(
 
     /** Lowers navigation guidance in the PCM itself; other channels and 0 dB pass through untouched. */
     private fun attenuateNavigation(data: ByteArray, offset: Int, length: Int) {
+        if ((guidance && audioFocusCoordinator.muteNavigation) ||
+            (sharedVoice && audioFocusCoordinator.sharedMuted)) {
+            data.fill(0, offset, offset + length)
+            return
+        }
         if (mappedChannel != AudioChannel.NAVIGATION) return
         NavigationAudioGain.scalePcm16(data, offset, length, navigationAttenuationDb)
     }
@@ -2187,11 +2362,12 @@ private class AudioRenderer(
     private fun requestAudioFocus() {
         val channel = mappedChannel ?: return
         val attributes = trackAttributes ?: return
+        if (guidance) track?.let(audioFocusCoordinator::registerGuidance)
         if (channel == AudioChannel.NAVIGATION) {
             Log.i(TAG, "audio focus skipped channel=NAVIGATION; overlays without ducking")
             return
         }
-        track?.let { audioFocusCoordinator.acquire(it, channel, attributes) }
+        track?.let { audioFocusCoordinator.acquire(it, channel, attributes, music = format.audioType == "media") }
     }
 
     private fun abandonAudioFocus() {
@@ -2429,6 +2605,7 @@ private class AudioRenderer(
                 "audio first PCM type=${format.payloadType} bytes=$length",
             )
         }
+        activity?.onPcm(data, offset, length)
         voiceFilter?.process(data, offset, length)
         applyNavigationAttenuation()
         attenuateNavigation(data, offset, length)

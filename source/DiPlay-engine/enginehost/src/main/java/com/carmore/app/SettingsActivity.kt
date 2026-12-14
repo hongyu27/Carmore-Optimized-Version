@@ -75,6 +75,10 @@ class SettingsActivity : Activity() {
             menuScroll = scroll.scrollY
             showQuality()
         })
+        val reduction = NavigationDucking.read(this)
+        content.addView(card("导航播报时压低音乐",
+            "降低 $reduction%，剩 ${100 - reduction}%，播完恢复。仅限有线和无线 CarPlay 音乐，彻底断开再重连生效。",
+            theme) { chooseNavigationDucking() })
         content.addView(card("连接教程", "查看 CarPlay / CarLife 连接步骤", theme) {
             startActivity(Intent(this, TutorialActivity::class.java))
         })
@@ -191,10 +195,33 @@ class SettingsActivity : Activity() {
         AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
             .setTitle("图标和文字大小")
             .setSingleChoiceItems(labels, values.indexOf(CarPlayDisplayScale.read(this))) { dialog, index ->
-                if (saveDisplay { CarPlayDisplayScale.save(this, values[index]) }) {
+                if (saveForReconnect { CarPlayDisplayScale.save(this, values[index]) }) {
                     dialog.dismiss()
                     menuScroll = scroll.scrollY
                     showMenu()
+                }
+            }.setNegativeButton("取消", null).show()
+    }
+
+    private fun chooseNavigationDucking() {
+        val options = NavigationDucking.options
+        val selected = options.indexOf(NavigationDucking.read(this))
+        val labels = options.map {
+            when (it) {
+                0 -> "0%（不压低）"
+                100 -> "100%（静音）"
+                else -> "$it%（剩 ${100 - it}%）"
+            }
+        }.toTypedArray()
+        AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
+            .setTitle("音乐降低比例")
+            .setSingleChoiceItems(labels, selected) { dialog, index ->
+                if (index == selected || saveForReconnect { NavigationDucking.save(this, options[index]) }) {
+                    dialog.dismiss()
+                    menuScroll = scroll.scrollY
+                    showMenu()
+                } else {
+                    (dialog as AlertDialog).listView.setItemChecked(selected, true)
                 }
             }.setNegativeButton("取消", null).show()
     }
@@ -211,7 +238,7 @@ class SettingsActivity : Activity() {
             val chosen = option == selected
             content.addView(card(if (chosen) "已选 · ${option.title}" else option.title,
                 option.hint, if (chosen) theme.copy(text = theme.accent, outline = theme.accent) else theme) {
-                if (chosen || saveDisplay { option.save(this) }) showMenu()
+                if (chosen || saveForReconnect { option.save(this) }) showMenu()
             })
         }
         scroll.scrollTo(0, 0)
@@ -222,7 +249,7 @@ class SettingsActivity : Activity() {
         if (showingQuality) showMenu() else super.onBackPressed()
     }
 
-    private fun saveDisplay(save: () -> Unit): Boolean {
+    private fun saveForReconnect(save: () -> Unit): Boolean {
         return try {
             save()
             android.widget.Toast.makeText(this, "已保存，彻底断开 CarPlay 后重连生效", android.widget.Toast.LENGTH_LONG).show()

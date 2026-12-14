@@ -40,6 +40,9 @@ import com.shilapi.xcertplay.airplay.AirPlayDeviceInfo
 import com.shilapi.xcertplay.airplay.AirPlayIdentity
 import com.shilapi.xcertplay.airplay.AirPlayMediaHandler
 import com.shilapi.xcertplay.airplay.AirPlaySession
+import com.shilapi.xcertplay.airplay.CarPlayAudioSignal
+import com.shilapi.xcertplay.airplay.CarPlayMediaButton
+import com.shilapi.xcertplay.hud.CarPlayCallState
 import com.shilapi.xcertplay.airplay.AirPlaySessionListener
 import com.shilapi.xcertplay.airplay.PairingStore
 import com.shilapi.xcertplay.airplay.VideoInCar
@@ -311,6 +314,8 @@ class CarPlayController(
     fun nowPlayingSnapshot(): com.shilapi.xcertplay.media.CarPlayNowPlaying =
         synchronized(playbackStatus) { playbackStatus.nowPlaying }
 
+    fun isPlaybackPaused(): Boolean = playbackStatus.playbackCode == 2
+
     /** One bounded payload, never a nearest-cover guess when a reference is absent. */
     fun matchingArtworkSnapshot(id: Int?): com.shilapi.xcertplay.transport.Iap2ArtworkTransfer? =
         synchronized(albumReplayLock) { initialArtworkReplay?.takeIf { id != null && it.id == id } }
@@ -318,6 +323,9 @@ class CarPlayController(
 
     /** Told when the iPhone starts or stops playing media; may run on any thread. */
     @Volatile var playbackListener: ((Boolean) -> Unit)? = null
+
+    /** Session-bound, independent of the activity that is displaying the projection. */
+    @Volatile var audioSignalListener: ((AirPlaySession, CarPlayAudioSignal, Boolean) -> Unit)? = null
 
     /** Optional distinct stop notification for a lost projection instead of an iPhone pause. */
     @Volatile var playbackResetListener: (() -> Unit)? = null
@@ -462,6 +470,7 @@ class CarPlayController(
                 WirelessBluetoothMedia.release(this@CarPlayController)
             }
             activeSession = session
+            if (replacement) audioSignalListener?.invoke(session, CarPlayAudioSignal.SESSION, true)
             val btPrefs = appContext.getSharedPreferences("xcertplay_airplay", android.content.Context.MODE_PRIVATE)
             if (config.allowBluetoothRadioSuspend && btPrefs.getBoolean("bt_suspend_during_carplay", false)) {
                 // close() marks [closed], and a closing session marks itself before onSessionEnded
@@ -483,6 +492,7 @@ class CarPlayController(
             if (currentCornerMask?.session === session) currentCornerMask = null
             if (activeSession === session) {
                 activeSession = null
+                audioSignalListener?.invoke(session, CarPlayAudioSignal.SESSION, false)
                 if (config.isolateWirelessBluetoothMedia) WirelessBluetoothMedia.release(this@CarPlayController)
                 synchronized(albumReplayLock) { initialArtworkReplay = null }
                 BydNavigationOutputs.endNow(preserveTurnOverlay = !closed && config.transport == CarPlayTransport.WIRELESS)
@@ -534,6 +544,10 @@ class CarPlayController(
         override fun onVideoPlaybackUiRequested(session: AirPlaySession) {
             debugLog("CarPlay requested the car's video player")
             if (activeSession === session) videoListener?.onVideoUiRequested()
+        }
+
+        override fun onAudioSignal(session: AirPlaySession, signal: CarPlayAudioSignal, active: Boolean) {
+            if (session === activeAirPlaySession()) audioSignalListener?.invoke(session, signal, active)
         }
 
         override fun onMainAudioAvailableToRelease(session: AirPlaySession) {
@@ -815,11 +829,29 @@ class CarPlayController(
     fun sendMediaButton(index: Int): Boolean {
         if (closed) return false
         val session = activeSession ?: return false
+        audioSignalListener?.invoke(session, CarPlayAudioSignal.USER_MEDIA_KEY, true)
         return try {
             touchExecutor.execute { session.sendMedia(index) }
             true
         } catch (_: Exception) {
             false
+        }
+    }
+
+    /** Recheck the original projection and the player's intent when the queued key actually runs. */
+    fun sendInterruptionKey(
+        session: AirPlaySession, index: Int, eligible: () -> Boolean, completed: (Boolean) -> Unit,
+    ) {
+        require(index == CarPlayMediaButton.PAUSE || index == CarPlayMediaButton.PLAY)
+        try {
+            touchExecutor.execute {
+                val sent = runCatching {
+                    activeAirPlaySession() === session && eligible() && session.sendMediaPress(index)
+                }.getOrDefault(false)
+                completed(sent)
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            completed(false)
         }
     }
 
@@ -831,6 +863,8 @@ class CarPlayController(
             wirelessGeneration.incrementAndGet()
             dashboardMapOutputVisible = false
         }
+        activeSession?.let { audioSignalListener?.invoke(it, CarPlayAudioSignal.SESSION, false) }
+        audioSignalListener = null
         firstTcpWatchdog?.terminate()
         wiredStartWatchdog?.terminate()
         if (config.isolateWirelessBluetoothMedia) WirelessBluetoothMedia.release(this)
@@ -982,11 +1016,24 @@ class CarPlayController(
     // HUD (SOME/IP) and cluster (AMap broadcast) keep separate state so one failing cannot stall the other.
     private fun onRouteFrame(frame: com.shilapi.xcertplay.iap2.wire.Iap2Frame) {
         BydNavigationOutputs.onFrame(frame)
+        if (frame.messageId == CarPlayCallState.CALL_STATE_UPDATE) {
+            activeAirPlaySession()?.let {
+                audioSignalListener?.invoke(it, CarPlayAudioSignal.CALL, BydNavigationOutputs.carPlayCall() != null)
+            }
+        }
         com.shilapi.xcertplay.glance.CarPlayGlance.onFrame(frame)
-        synchronized(playbackStatus) {
+        val cancelInterruption: Boolean
+        val change = synchronized(playbackStatus) {
             val previousPlaying = playbackStatus.playing
-            playbackStatus.acceptUpdate(frame)?.let { it to (it.playing != previousPlaying) }
-        }?.let { (update, playingChanged) ->
+            val update = playbackStatus.acceptUpdate(frame)
+            cancelInterruption = frame.messageId == com.shilapi.xcertplay.media.CarPlayPlaybackStatus.NOW_PLAYING_UPDATE &&
+                playbackStatus.playbackCode !in 1..2
+            update?.let { it to (it.playing != previousPlaying) }
+        }
+        if (cancelInterruption) activeAirPlaySession()?.let {
+            audioSignalListener?.invoke(it, CarPlayAudioSignal.USER_MEDIA_KEY, true)
+        }
+        change?.let { (update, playingChanged) ->
             nowPlayingListener?.invoke(update)
             if (playingChanged) playbackListener?.invoke(update.playing)
         }

@@ -1,6 +1,15 @@
 # CarMore 优化记录
 
-[下载本版](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R43) · [安装与使用](INSTALL.md) · [已知问题](KNOWN_ISSUES.md)
+[下载本版](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.2-R1) · [安装与使用](INSTALL.md) · [已知问题](KNOWN_ISSUES.md)
+
+## V1.2 R1（115） · 2026-12-14
+
+- 新增「设置 → 导航播报时压低音乐」。有线、无线 CarPlay 都可以选 0% 到 100% 共六档。默认降低 60%，导航播完自动恢复。改完彻底断开再连接。
+- 通话和可识别的语音消息优先播放，暂时静音独立的导航播报。结束后恢复后续提示，符合条件时尝试续播原来正在放的歌。手机先暂停时由手机决定是否恢复，混在同一条音轨里的语音和音乐可能无法分开。
+- 保留 114 的无线音乐协商、蓝牙配对和重连、原签名、CarLife、USB 优先及后台保持。连接后仍由车主手动点播放。
+- 建议使用安卓 7.0 及以上车机。模拟器实测 4.3.1 拒装、4.4.2 和 6.0 打开后闪退、7.0 可进入首页。通话、语音消息和无线重连待实车验证。
+
+[本版说明与测试结果](docs/V1.2-R1/RELEASE.md) · [导航设置](INSTALL.md#导航播报时压低音乐) · [下载 V1.2 R1](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.2-R1)
 
 ## v1.1-R43（114） · 2026-12-13
 

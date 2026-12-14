@@ -1,0 +1,2 @@
+1808c0040532ec215a3413ed8b4d2cc6a121dd88f9eb71b67e98ff078cf02b04  CarMore-V1.2-R1-Release.apk
+d8ce31ce5209762ce2432c2067b784e214d46aa7681f1bfec310299f194aecab  CarMore-engine-source-V1.2-R1.zip

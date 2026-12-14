@@ -10,6 +10,20 @@ class CarPlayPlaybackStatusTest {
         Iap2Messages.buildRaw(CarPlayPlaybackStatus.NOW_PLAYING_UPDATE, block)
 
     @Test
+    fun pauseIsDistinctFromStopAndSeekEvenWhenUiPlayingFlagIsUnchanged() {
+        val status = CarPlayPlaybackStatus()
+        for (code in listOf(1, 2, 0, 3, 4, 2)) {
+            status.acceptUpdate(update { group(1) { u8(0, code) } })
+            assertEquals(code, status.playbackCode)
+            status.acceptUpdate(update { group(1) { u32(1, 900L) } })
+            assertEquals(code, status.playbackCode)
+            assertEquals(code == 1, status.playing)
+        }
+        status.clearAll()
+        assertNull(status.playbackCode)
+    }
+
+    @Test
     fun reportsOnlyChangesOfThePlaybackStatus() {
         val status = CarPlayPlaybackStatus()
 

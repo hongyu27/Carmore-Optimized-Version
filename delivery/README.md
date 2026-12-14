@@ -1,15 +1,20 @@
-# 下载 CarMore 114
+# 下载 CarMore V1.2 R1（115）
 
-[114 发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R43) · [图文教程](../INSTALL.md) · [问题与解决办法](../KNOWN_ISSUES.md) · [开发交接](../项目交接单.md)
+[最新发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.2-R1) · [图文教程](../INSTALL.md) · [问题与解决办法](../KNOWN_ISSUES.md) · [开发交接](../项目交接单.md)
 
 | 文件 | 用途 |
 | --- | --- |
-| [CarMore-v1.1-R43-Release.apk](R43/CarMore-v1.1-R43-Release.apk) | 车主只需下载这一项。请在停车时安装和测试。 |
-| [CarMore-engine-source-R43.zip](R43/CarMore-engine-source-R43.zip) | 完整的 114 引擎工程、合包脚本及测试，不含原车机外壳与 CarLife 的完整源码。 |
-| [CarMore-114-CarPlay.pdf](R43/CarMore-114-CarPlay.pdf) | 三页离线指南，介绍无线听歌、配置检查与音量对比。 |
-| [SHA256SUMS.txt](R43/SHA256SUMS.txt) | 进入 R43 目录运行 `sha256sum -c SHA256SUMS.txt`，或在 Windows 用 `Get-FileHash` 比对对应文件。 |
+| [CarMore-V1.2-R1-Release.apk](V1.2-R1/CarMore-V1.2-R1-Release.apk) | 车主只需下载这一项。请使用安卓 7.0 及以上车机，停车后安装和测试。 |
+| [CarMore-engine-source-V1.2-R1.zip](V1.2-R1/CarMore-engine-source-V1.2-R1.zip) | 完整的 V1.2 R1 引擎工程、合包脚本及测试，不含原车机外壳与 CarLife 的完整源码。 |
+| [SHA256SUMS.txt](V1.2-R1/SHA256SUMS.txt) | 在本目录下进入 V1.2-R1 子目录运行 `sha256sum -c SHA256SUMS.txt`，或在 Windows 用 `Get-FileHash` 比对对应文件。 |
 
-GitHub 自动生成的 Source code 附件是仓库快照。只取引擎时选上面的 engine-source 包，需要合包时保留 103 的安装包和参考源码。查看每一版的改动可直接读[代码补丁](../src/README.md)。
+GitHub 发布页附带的 APK 和引擎源码包与本目录中 V1.2-R1 版本的文件一致。GitHub 自动生成的 Source code 附件是仓库快照。只取引擎时选上面的 engine-source 包，需要合包时保留 103 的安装包和参考源码。查看每一版的改动可直接读[代码补丁](../src/README.md)。
+
+## 114 历史版本
+
+[发布说明](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.1-R43) · [安装包](R43/CarMore-v1.1-R43-Release.apk) · [完整源码](R43/CarMore-engine-source-R43.zip) · [三页离线指南](R43/CarMore-114-CarPlay.pdf) · [本目录校验表](R43/SHA256SUMS.txt)
+
+114 发布页的引擎源码包经过精简，请使用下载来源对应的校验表。
 
 ## 109 历史版本
 

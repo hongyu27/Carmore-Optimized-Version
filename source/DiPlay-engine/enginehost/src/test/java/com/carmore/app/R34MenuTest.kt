@@ -92,7 +92,7 @@ class R34MenuTest {
                 .first { it.childCount >= 7 }
             fun cards() = (0 until body.childCount).map { body.getChildAt(it) }.filterIsInstance<LinearLayout>()
             fun names() = cards().map { (it.getChildAt(0) as TextView).text.toString() }
-            val menu = listOf("启动时进入", "无线 CarPlay", "显示比例", "画质调节", "连接教程", "诊断与日志", "许可与致谢")
+            val menu = listOf("启动时进入", "无线 CarPlay", "显示比例", "画质调节", "导航播报时压低音乐", "连接教程", "诊断与日志", "许可与致谢")
             assertEquals(menu, names())
             capture(body, width, "settings-$widthDp")
             cards()[0].performClick()
