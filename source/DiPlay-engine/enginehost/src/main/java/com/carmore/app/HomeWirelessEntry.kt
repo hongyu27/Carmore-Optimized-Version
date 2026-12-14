@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Bundle
 import android.view.ViewTreeObserver
 import android.widget.Toast
@@ -19,8 +20,30 @@ internal class HomeWirelessEntry(private val home: Activity) :
     private var resumed = false
     private var handled = false
     @Volatile private var visit = 0
+    private val modes = home.getSharedPreferences("unified_mode", Context.MODE_PRIVATE)
+    private val modeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "mode") {
+            if (modes.getString("mode", "") == "android") {
+                StartupRouter.beginAndroid(home)
+            } else {
+                StartupRouter.endPending(home)
+                disarmLegacyResume()
+            }
+        }
+    }
+
+    // Warm launcher intents go straight to the fixed shell's onNewIntent. Its only
+    // fallback when idle is last_mode. A manual return must leave that path idle,
+    // without touching the driver's startup_mode or the active service's mode.
+    private fun disarmLegacyResume() {
+        if (modes.getString("mode", "").isNullOrEmpty() && modes.contains("last_mode"))
+            modes.edit().remove("last_mode").apply()
+    }
 
     fun install() {
+        disarmLegacyResume()
+        modes.registerOnSharedPreferenceChangeListener(modeListener)
+        HomePhoneSwitch.install(home)
         home.application.registerActivityLifecycleCallbacks(this)
     }
 
@@ -28,6 +51,7 @@ internal class HomeWirelessEntry(private val home: Activity) :
         if (!resumed || handled || !home.hasWindowFocus() || home.isFinishing || home.isDestroyed)
             return@Runnable
         handled = true
+        if (StartupRouter.suppressHomeRadio(home)) return@Runnable
         val current = visit
         WirelessModeSwitch.onHomeEntry(home.applicationContext, { current != visit }) { direct, result ->
             val hint = WirelessModeSwitch.problem(direct, result) ?: return@onHomeEntry
@@ -63,6 +87,8 @@ internal class HomeWirelessEntry(private val home: Activity) :
     override fun onActivityDestroyed(activity: Activity) {
         if (activity !== home) return
         if (resumed) onActivityPaused(activity)
+        modes.unregisterOnSharedPreferenceChangeListener(modeListener)
+        StartupRouter.forgetHome(home)
         home.application.unregisterActivityLifecycleCallbacks(this)
     }
 
@@ -75,7 +101,7 @@ internal class HomeWirelessEntry(private val home: Activity) :
         // The shell's ModeProvider lives in this process. A persisted selection alone
         // can outlive a car restart, so confirm that the selected runtime still exists.
         fun projectionRunning(app: Context): Boolean {
-            if (StartupRouter.blockAutomaticEntry(app)) return true
+            if (StartupRouter.suppressHomeRadio(app)) return true
             val prefs = app.getSharedPreferences("unified_mode", Context.MODE_PRIVATE)
             if (prefs.getString("stop_status", null) != "running") return false
             val process = when (prefs.getString("mode", null)) {

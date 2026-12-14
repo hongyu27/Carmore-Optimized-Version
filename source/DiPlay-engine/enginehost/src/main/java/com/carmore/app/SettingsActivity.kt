@@ -15,6 +15,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 
 /** CarMore-style settings page for the unified app. */
 class SettingsActivity : Activity() {
@@ -172,12 +173,19 @@ class SettingsActivity : Activity() {
         AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
             .setTitle("启动时进入（下次启动生效）")
             .setSingleChoiceItems(labels, current) { dialog, index ->
-                dialog.dismiss()
                 if (index != current) {
-                    prefs().edit().putString(KEY_STARTUP, modes[index]).apply()
+                    // A head unit can kill the process as soon as the settings window closes.
+                    if (!prefs().edit().putString(KEY_STARTUP, modes[index]).commit()) {
+                        // commit() also updates the in-memory map on a failed write.
+                        prefs().edit().putString(KEY_STARTUP, modes[current]).apply()
+                        (dialog as AlertDialog).listView.setItemChecked(current, true)
+                        Toast.makeText(this, "启动选项没能保存，请重试。", Toast.LENGTH_LONG).show()
+                        return@setSingleChoiceItems
+                    }
                     menuScroll = scroll.scrollY
                     showMenu()
                 }
+                dialog.dismiss()
             }
             .setNegativeButton("取消", null)
             .show()

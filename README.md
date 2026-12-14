@@ -2,7 +2,9 @@
 
 在安卓车机上使用 iPhone 的 CarPlay 和安卓手机的 CarLife。iPhone 可以插 USB 数据线，也可以通过车机热点或 Wi-Fi 直连无线投屏。
 
-**V1.2 R1（115）· 2026-12-14 · CarPlay 声音优化**
+**当前开发基线为 [V1.2 R2（116）](项目交接单.md)**。车主于 2026 年 12 月 14 日复测确认本版 CarLife USB 直连正常。
+
+下方公开下载对应 V1.2 R1（115），包含 CarPlay 声音优化。
 
 [**下载车机安装包 APK**](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.2-R1/CarMore-V1.2-R1-Release.apk)　｜　[发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.2-R1)　｜　[图文教程](INSTALL.md)　｜　[问题排查](KNOWN_ISSUES.md)　｜　[更新记录](CHANGELOG.md)
 
@@ -49,6 +51,6 @@ USB 彻底断开后不拔线重连、Wi-Fi 直连反复连接、Siri 和通话�
 
 ## 源码与许可
 
-[在线查看 V1.2 R1 引擎源码](source/DiPlay-engine) · [合包工具](source/src/scripts) · [下载源码 ZIP](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.2-R1/CarMore-engine-source-V1.2-R1.zip) · [版本补丁](src/README.md) · [构建说明](项目交接单.md) · [校验与旧版下载](delivery/README.md)
+[查看 V1.2 R2 引擎源码](source/DiPlay-engine) · [合包工具](source/src/scripts) · [下载 V1.2 R1 源码 ZIP](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.2-R1/CarMore-engine-source-V1.2-R1.zip) · [版本补丁](src/README.md) · [构建说明](项目交接单.md) · [校验与旧版下载](delivery/README.md)
 
 CarPlay 引擎基于 [DiPlay](https://github.com/shihabal3amri/DiPlay)，沿用 GPL-3.0。原车机外壳和 CarLife SDK 归各自权利人所有，源码包不含它们的完整工程。仅供获授权的设备与场景使用。项目与 Apple、百度、比亚迪及 DiPlay 官方无隶属关系。[声明与许可](NOTICE.md)

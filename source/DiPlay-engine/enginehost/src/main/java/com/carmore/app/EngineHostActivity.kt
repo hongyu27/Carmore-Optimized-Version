@@ -183,6 +183,13 @@ class EngineHostActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // The system USB alias enters this process directly, without visiting the home screen.
+        // Decline before touching a held session, asking for permissions or preparing either radio.
+        if (AppleHandoff.blockUsbEntry(this, intent)) {
+            destroyRequested = true
+            finish()
+            return
+        }
         StartupRouter.clearReturn(this)
         CarPlayDiagnostics.event(this, "activity created")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -406,7 +413,7 @@ class EngineHostActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (manualDisconnect || backgroundHold || destroyRequested) return
+        if (manualDisconnect || backgroundHold || destroyRequested || AppleHandoff.blockUsbEntry(this, intent)) return
         applyWirelessSetting()
         if (activeTransport == CarPlayTransport.WIRELESS && hasAppleUsbDevice()) {
             onUsbAttached()
@@ -447,6 +454,7 @@ class EngineHostActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (!::fullscreen.isInitialized) return
         fullscreen.restore()
         CarPlayDiagnostics.event(this, "activity configuration_changed")
     }
@@ -481,6 +489,12 @@ class EngineHostActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (!::fullscreen.isInitialized) {
+            // A rejected USB entry never installed receivers and owns no controller or service.
+            startupExecutor.shutdownNow()
+            super.onDestroy()
+            return
+        }
         CarPlayDiagnostics.event(this, "activity destroyed held=$backgroundHold")
         destroyRequested = true
         fullscreen.dispose()
@@ -1176,7 +1190,9 @@ class EngineHostActivity : Activity() {
         val wired = activeTransport == CarPlayTransport.WIRED && controller != null
         usbReopen.disconnected(connectedNode.takeIf { wired && state == State.CONNECTED })
         state = State.IDLE
+        val previous = controller
         closeSessionOnly()
+        if (previous != null && !previous.awaitClosed(0)) watchTeardown(applicationContext, previous)
         // The controller unbinds and detaches its own VPN. A delayed stop from this
         // activity must never touch a later connection that is using the same service.
         if (wired) lastManualUsbClose = SystemClock.elapsedRealtime()
@@ -1247,7 +1263,7 @@ class EngineHostActivity : Activity() {
     private var usbScanGeneration = 0
 
     private fun onUsbAttached() {
-        if (manualDisconnect || destroyRequested) return
+        if (manualDisconnect || destroyRequested || StartupRouter.androidOwnsConnection(this)) return
         CarPlayDiagnostics.event(this, "usb attached")
         appendLog("Apple USB attached")
         if (reconnectRunnable != null && !wirelessRetry) return
@@ -1820,14 +1836,48 @@ class EngineHostActivity : Activity() {
             }
         }
 
-        private fun releaseHeldSession() {
+        // close() returns before the phone, USB and VPN have finished releasing.
+        // Gate a fast manual switch without sleeping or binding a stopped service.
+        private fun watchTeardown(app: Context, previous: CarPlayController) {
+            val token = StartupRouter.markClosing(app)
+            Thread({
+                if (previous.awaitClosed(Long.MAX_VALUE))
+                    holdHandlerInstance.post { StartupRouter.closed(app, token) }
+            }, "CarMore-wait-for-close").apply { isDaemon = true }.start()
+        }
+
+        /** Called only on the main thread after the private service has checked the hold token. */
+        internal fun releaseHeldForAndroid(done: (Boolean) -> Unit) {
+            val app = appContextRef ?: return done(false)
+            val closing = heldController ?: return done(false)
+            val token = StartupRouter.heldToken(app) ?: return done(false)
+            val requested = releaseHeldSession(forAndroid = true)
+            // close() starts asynchronous USB, VPN and wireless teardown. Keep the service alive
+            // until it has reported the result, and never stop a newer controller on a late reply.
+            Thread({
+                val closed = closing.awaitClosed(8_000L)
+                holdHandlerInstance.post {
+                    val same = lastController === closing && heldController == null
+                    val ours = same && token == StartupRouter.heldToken(app)
+                    val ok = ours && requested && closed
+                    if (ours) {
+                        if (!closed) watchTeardown(app, closing)
+                        StartupRouter.clearReturn(app)
+                    }
+                    done(ok && StartupRouter.heldToken(app) == null)
+                    if (same) runCatching { app.stopService(Intent(app, EngineKeepAliveService::class.java)) }
+                }
+            }, "CarMore-apple-handoff").start()
+        }
+
+        private fun releaseHeldSession(forAndroid: Boolean = false): Boolean {
             holdHandlerInstance.removeCallbacks(retryHeldRunnable)
             heldRetryQueued = false
             holdHandlerInstance.removeCallbacks(releaseHeldRunnable)
             val closing = heldController
             val media = heldSink
             if (closing != null) appContextRef?.let {
-                StartupRouter.clearReturn(it)
+                if (!forAndroid) StartupRouter.clearReturn(it)
                 CarPlayDiagnostics.event(it, "hold released transport=$heldTransport")
             }
             heldController = null
@@ -1840,11 +1890,12 @@ class EngineHostActivity : Activity() {
                 lastController = closing
                 runCatching { closing.activeAirPlaySession()?.close() }
             }
-            runCatching { closing?.close() }
-            runCatching { media?.close() }
-            appContextRef?.let { context ->
+            val controllerClosed = runCatching { closing?.close() }.isSuccess
+            val mediaClosed = runCatching { media?.close() }.isSuccess
+            if (!forAndroid) appContextRef?.let { context ->
                 runCatching { context.stopService(Intent(context, EngineKeepAliveService::class.java)) }
             }
+            return controllerClosed && mediaClosed
         }
 
         internal const val APPLE_VENDOR_ID = 0x05ac

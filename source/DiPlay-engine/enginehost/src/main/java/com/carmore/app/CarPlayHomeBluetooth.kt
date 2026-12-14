@@ -105,7 +105,7 @@ internal class CarPlayHomeBluetooth(private val home: Activity) : BroadcastRecei
         } catch (_: RuntimeException) {
             return
         }
-        if (!allowed || StartupRouter.blockAutomaticEntry(home)) return
+        if (!allowed || StartupRouter.suppressHomeRadio(home)) return
         val launched = runCatching { home.startActivity(Intent(home, EngineHostActivity::class.java)) }.isSuccess
         if (launched) {
             lastLaunch = now

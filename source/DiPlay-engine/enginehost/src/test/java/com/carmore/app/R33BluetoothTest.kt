@@ -129,7 +129,7 @@ class R37HomeTest {
 
     @Test fun startupHasOneOwnerAndNeverOverridesExplicitShellNavigation() {
         for ((mode, target) in listOf("home" to null, "apple" to EngineHostActivity::class.java.name,
-            "android" to "com.baidu.carlifevehicle.CarlifeActivity", "unknown" to null)) {
+            "android" to null, "unknown" to null)) {
             val a = home()
             choose(a, mode)
             StartupRouter.applyIfNeeded(a)

@@ -44,7 +44,10 @@ class EngineKeepAliveService : Service() {
             if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
             @Suppress("DEPRECATION")
             val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE) ?: return
-            if (device.vendorId == EngineHostActivity.APPLE_VENDOR_ID) EngineHostActivity.heldAppleUsbAttached()
+            if (device.vendorId == EngineHostActivity.APPLE_VENDOR_ID &&
+                !StartupRouter.androidOwnsConnection(this@EngineKeepAliveService)) {
+                EngineHostActivity.heldAppleUsbAttached()
+            }
         }
     }
 
@@ -108,7 +111,10 @@ class EngineKeepAliveService : Service() {
         super.onDestroy()
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    override fun onBind(intent: Intent?): IBinder? =
+        if (intent?.action == AppleHandoff.ACTION)
+            AppleHandoff.endpoint(applicationContext) { EngineHostActivity.releaseHeldForAndroid(it) }
+        else null
 
     private fun startForegroundCompat() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

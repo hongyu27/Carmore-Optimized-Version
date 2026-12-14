@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare an unsigned 115 test build only from the pinned signed 103 and matching engines."""
+"""Prepare an unsigned 116 test build only from the pinned signed 103 and matching engines."""
 import argparse
 import hashlib
 import struct
@@ -15,8 +15,8 @@ from patch_p57rc import engine_outputs, verify_dex, verify_manifest
 R32 = "780f596b05bf07e955315716aaeb4cfcbedfd4fced229ab650272110d2acaded"
 R18 = "f2a67a4ef1298302c6a080773b66739b10291be2d949b7698c987af0a5f1a535"
 MANIFEST = "AndroidManifest.xml"
-VERSION_CODE = 115
-VERSION_NAME = "V1.2 R1"
+VERSION_CODE = 116
+VERSION_NAME = "V1.2 R2"
 
 
 def version_only(data):
@@ -91,7 +91,7 @@ def build(base, old_engine, new_engine, output, apksigner="apksigner", zipalign=
         root, _ = parse_axml(engine.read(MANIFEST))
         attrs = {k: v for _, k, v, _ in root["attrs"]}
         if (attrs["versionName"], attrs["versionCode"]) != (VERSION_NAME, str(VERSION_CODE)):
-            raise ValueError("expected V1.2 R1 release engine")
+            raise ValueError("expected V1.2 R2 release engine")
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         raw, aligned = Path(temp) / "raw.apk", Path(temp) / "aligned.apk"
         with ZipFile(base) as original, ZipFile(raw, "w") as target:
@@ -114,7 +114,7 @@ def build(base, old_engine, new_engine, output, apksigner="apksigner", zipalign=
                 if result.read(name) != (replace[name] if name in replace else original.read(name)):
                     raise ValueError("mismatch: " + name)
         aligned.rename(output)
-        print("Verified", len(names) - 2, "unchanged entries. Unsigned V1.2 R1 requires local R18 signing.")
+        print("Verified", len(names) - 2, "unchanged entries. Unsigned V1.2 R2 requires local R18 signing.")
 
 
 if __name__ == "__main__":
