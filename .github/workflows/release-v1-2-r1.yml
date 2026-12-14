@@ -1,0 +1,42 @@
+name: Attach verified CarMore V1.2 R1 downloads
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    if: github.repository == 'hongyu27/Carmore-Optimized-Version' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the pinned tag and attach only missing files to the 115 draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=v1.2-R1
+          commit=a1e471abbfc70838c5df213de00a5e767e07a77b
+          release="repos/$GITHUB_REPOSITORY/releases/481186576"
+          gh api "$release" | jq -e --arg tag "$tag" --arg sha "$commit" \
+            '.tag_name == $tag and .target_commitish == $sha and .draft == true'
+          git init -q
+          git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag"
+          test "$(git rev-parse FETCH_HEAD)" = "$commit"
+          files=(CarMore-V1.2-R1-Release.apk CarMore-engine-source-V1.2-R1.zip SHA256SUMS.txt)
+          for file in "${files[@]}"; do
+            git show "$commit:delivery/V1.2-R1/$file" > "$file"
+          done
+          echo '2ade2e899b03ef7d058cfdd87ac9bdfd25ada2aae26bf32d349ee0e114ab08b2  SHA256SUMS.txt' | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+          for file in "${files[@]}"; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            asset="$(gh api "$release/assets" | jq -r --arg name "$file" '.[] | select(.name == $name) | .id')"
+            if [ -z "$asset" ]; then
+              gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "$file"
+            fi
+            gh api "$release/assets" | jq -e --arg name "$file" --arg hash "$digest" \
+              'any(.[]; .name == $name and .state == "uploaded" and .digest == $hash)'
+          done
