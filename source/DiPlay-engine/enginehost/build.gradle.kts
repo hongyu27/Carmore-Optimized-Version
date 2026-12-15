@@ -12,8 +12,8 @@ android {
         applicationId = "com.carmore.engine"
         minSdk = 24
         targetSdk = 28
-        versionCode = 116
-        versionName = "V1.2 R2"
+        versionCode = 123
+        versionName = "V1.2 R9"
     }
 
     buildTypes {

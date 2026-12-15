@@ -65,14 +65,29 @@ class TutorialActivity : Activity() {
             "2. 在 iPhone 上把声音输出选为原车蓝牙，等投屏画面出现后再点播放。如仍然暂停，先在原车「蓝牙音乐」里播放，再回 CarPlay。",
         )))
         content.addView(space(12))
-        content.addView(section("CarLife（安卓手机）", theme, listOf(
-            "1. 在安卓手机安装并打开 CarLife 应用。",
-            "2. 用数据线连接车机 USB 数据口。",
-            "3. 打开 CarMore，点击“安卓手机”。",
-            "4. 手机端允许 USB 调试/投屏权限，等待 CarLife 画面。",
+        content.addView(section("CarLife（安卓手机）· 有线", theme, listOf(
+            "1. 停好车，解锁安卓手机，安装并打开 CarLife。",
+            "2. 在 CarMore 首页点「安卓手机」，选「有线」。用能传数据的线接到车机 USB 数据口。",
+            "3. 确认是自己的设备后，按车机和手机提示授权。已授权时可能不再弹窗。等投屏画面出现，再试触控和声音。",
+        )))
+        content.addView(space(12))
+        content.addView(section("CarLife · 热点", theme, listOf(
+            "1. 在「安卓手机」里选「热点」，按页面提示让手机和车机连到同一网络。例如，打开车机热点，让手机加入。",
+            "2. 在手机上打开 CarLife，按提示确认连接。无需改动无线 CarPlay 设置或删除蓝牙配对。",
+        )))
+        content.addView(space(12))
+        content.addView(section("CarLife · 一直等待连接", theme, listOf(
+            "1. 有线连接时，点右下角齿轮 →「USB 设备」→「扫描」。插线后没有新增设备，先换数据线或数据口。有手机时，检查授权和忽略列表。",
+            "2. 用热点时，核对手机和车机的网络名称，确认手机没有自动切到别的网络。",
+            "3. 记下最后的提示。点「切换手机」回首页，打开「设置 → 诊断与日志 → CarLife 连接检查」。",
+        )))
+        content.addView(space(12))
+        content.addView(section("CarLife · 保存日志", theme, listOf(
+            "在 CarLife 页面点右下角齿轮或「Help」，向下滑，点「保存日志」→「确认创建」。文件通常在下载目录的 CarMoreLogs 文件夹。",
+            "「导出 CarPlay 诊断日志」只用于苹果手机。分享日志前请遮住设备名称、地址等个人信息。",
         )))
         content.addView(space(20))
-        content.addView(hint("连接失败时请记下屏幕提示。需要复现时，先在「设置 → 诊断与日志」开启会话日志，连接失败后再导出。", theme))
+        content.addView(hint("排查 CarPlay 时，先在「设置 → 诊断与日志」开启「会话日志」，重新连接后再导出。", theme))
     }
 
     private fun title(text: String, theme: Theme): TextView = TextView(this).apply {

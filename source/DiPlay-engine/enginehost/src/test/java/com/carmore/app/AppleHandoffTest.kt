@@ -1,6 +1,7 @@
 package com.carmore.app
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
@@ -11,6 +12,10 @@ import android.os.Bundle
 import android.os.Looper
 import android.os.Messenger
 import android.widget.Button
+import android.widget.TextView
+import android.widget.FrameLayout
+import org.robolectric.shadows.ShadowAlertDialog
+import org.robolectric.shadows.ShadowToast
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
@@ -48,7 +53,17 @@ class AppleHandoffTest {
     }
 
     // Match the fixed shell's actual names and reflection signatures.
+    class Card(home: Activity) : FrameLayout(home) {
+        @JvmField val E0 = TextView(home).apply { text = "点击开始连接" }
+        init { addView(E0) }
+    }
+
     class Shell : Activity() {
+        lateinit var O0: TextView
+        lateinit var T0: TextView
+        lateinit var card: Card
+        @JvmField var c = ""
+        var failEntry = false
         lateinit var K0: Button
         lateinit var L0: Button
         lateinit var calls: Calls
@@ -58,10 +73,18 @@ class AppleHandoffTest {
             calls = Calls(super.getApplicationContext())
             K0 = Button(this)
             L0 = Button(this)
+            O0 = TextView(this)
+            T0 = TextView(this).apply { text = "正在启动…" }
+            card = Card(this).apply { addView(L0) }
         }
         override fun getApplicationContext(): Context =
             if (::calls.isInitialized) calls else super.getApplicationContext()
-        fun l(restart: Boolean, mode: String) { entries += restart to mode }
+        fun l(restart: Boolean, mode: String) {
+            check(!failEntry)
+            entries += restart to mode
+            c = mode
+            O0.text = "正在准备连接模块…"
+        }
     }
 
     private val controller = Robolectric.buildActivity(Shell::class.java).setup()
@@ -85,7 +108,7 @@ class AppleHandoffTest {
 
     private fun bind(release: ((Boolean) -> Unit) -> Unit) {
         endpoint(release)
-        AppleHandoff.releaseForAndroid(home) { results += it }
+        AppleHandoff.releaseForAndroid(home, StartupRouter.heldToken(home)) { results += it }
     }
 
     private fun assertBoundOnlyToExistingService() {
@@ -94,6 +117,35 @@ class AppleHandoffTest {
         assertEquals(AppleHandoff.ACTION, intent.action)
         assertEquals(0, flags and Context.BIND_AUTO_CREATE)
         assertTrue(home.calls.starts.isEmpty())
+    }
+
+    @Test fun onlyAndroidBindingGetsTheCarLifeStatus() {
+        HomePhoneSwitch.install(home)
+        home.c = "apple"
+        home.O0.text = "正在准备连接模块…"
+        assertEquals("正在准备连接模块…", home.O0.text.toString())
+        assertEquals("正在启动…", home.T0.text.toString())
+        home.c = "android"
+        home.O0.text = "正在准备连接模块…"
+        assertEquals("正在启动 CarLife，请稍候…", home.O0.text.toString())
+        assertEquals("正在启动 CarLife，请稍候…", home.T0.text.toString())
+        home.O0.text = "无法绑定连接模块。"
+        assertEquals("CarLife 服务暂不可用，请点「重试释放」。", home.O0.text.toString())
+        assertEquals("正在启动…", home.T0.text.toString())
+        home.O0.text = "正在断开连接并释放资源…"
+        assertEquals("正在断开连接并释放资源…", home.O0.text.toString())
+        home.O0.text = "正在准备连接模块…"
+        home.c = "apple"
+        home.O0.text = "正在准备连接模块…"
+        assertEquals("正在启动…", home.T0.text.toString())
+    }
+
+    @Test fun shellErrorDoesNotBlameAnAppleConnection() {
+        HomePhoneSwitch.install(home)
+        home.failEntry = true
+        home.L0.performClick()
+        assertTrue(ShadowToast.getTextOfLatestToast().toString().contains("未能打开 CarLife"))
+        assertFalse(StartupRouter.androidOwnsConnection(home))
     }
 
     @Test fun idleAndManualDisconnectNeverStartOrBindAnEngine() {
@@ -123,6 +175,88 @@ class AppleHandoffTest {
         assertBoundOnlyToExistingService()
     }
 
+    private fun prompt() = requireNotNull(ShadowAlertDialog.getLatestAlertDialog()).also {
+        assertTrue(it.isShowing)
+        assertEquals("切换", it.getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
+        assertEquals("取消", it.getButton(AlertDialog.BUTTON_NEGATIVE).text.toString())
+    }
+
+    @Test fun cancelAndBackKeepAppleHeldAndNeverStartAnAndroidRequest() {
+        returnToHome(true)
+        val hold = requireNotNull(StartupRouter.heldToken(home))
+        HomePhoneSwitch.install(home)
+        home.L0.performClick()
+        val first = prompt()
+        home.L0.performClick()
+        assertSame(first, prompt())
+        assertNull(StartupRouter.pendingAndroid(home))
+        assertTrue(home.calls.binds.isEmpty())
+        first.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        main.idle()
+        assertFalse(first.isShowing)
+        home.L0.performClick()
+        val next = prompt()
+        assertNotSame(first, next)
+        next.cancel()
+        main.idle()
+        assertTrue(home.entries.isEmpty())
+        assertTrue(home.calls.binds.isEmpty())
+        assertTrue(home.calls.starts.isEmpty())
+        assertNull(StartupRouter.pendingAndroid(home))
+        assertEquals(hold, StartupRouter.heldToken(home))
+        assertTrue(home.K0.isEnabled && home.L0.isEnabled)
+    }
+
+    @Test fun aReplacedHoldCannotBeReleasedByConfirmingThePreviousPrompt() {
+        returnToHome(true)
+        val old = requireNotNull(StartupRouter.heldToken(home))
+        HomePhoneSwitch.install(home)
+        home.L0.performClick()
+        val dialog = prompt()
+        main.idleFor(1, TimeUnit.SECONDS)
+        returnToHome(true)
+        val current = requireNotNull(StartupRouter.heldToken(home))
+        assertNotEquals(old, current)
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        main.idle()
+        assertNull(StartupRouter.pendingAndroid(home))
+        assertTrue(home.calls.binds.isEmpty())
+        assertTrue(home.entries.isEmpty())
+        assertEquals(current, StartupRouter.heldToken(home))
+    }
+
+    @Test fun leavingHomeDismissesPromptAndInvalidatesQueuedConfirmation() {
+        returnToHome(true)
+        val entry = HomeWirelessEntry(home)
+        entry.install()
+        try {
+            entry.onActivityResumed(home)
+            home.L0.performClick()
+            val dialog = prompt()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            entry.onActivityPaused(home)
+            main.idle()
+            assertFalse(dialog.isShowing)
+            assertTrue(home.calls.binds.isEmpty())
+            assertNull(StartupRouter.pendingAndroid(home))
+            assertTrue(home.entries.isEmpty())
+        } finally {
+            entry.onActivityDestroyed(home)
+        }
+    }
+
+    @Test fun confirmationCannotReplaceANewerAndroidRequest() {
+        returnToHome(true)
+        HomePhoneSwitch.install(home)
+        home.L0.performClick()
+        val newer = requireNotNull(StartupRouter.beginAndroid(home))
+        prompt().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        main.idle()
+        assertTrue(home.calls.binds.isEmpty())
+        assertEquals(newer, StartupRouter.pendingAndroid(home))
+        assertTrue(home.entries.isEmpty())
+    }
+
     @Test fun androidButtonWaitsForReleaseAndRepeatedTapsOnlyEnterOnce() {
         returnToHome(true)
         lateinit var reply: (Boolean) -> Unit
@@ -130,17 +264,23 @@ class AppleHandoffTest {
         HomePhoneSwitch.install(home)
         home.L0.performClick()
         home.L0.performClick()
+        val confirm = prompt().getButton(AlertDialog.BUTTON_POSITIVE)
+        confirm.performClick()
+        confirm.performClick()
         main.idle()
         assertTrue(home.entries.isEmpty())
         assertTrue(StartupRouter.androidOwnsConnection(home))
         assertFalse(home.K0.isEnabled)
         assertFalse(home.L0.isEnabled)
+        assertEquals("正在断开苹果连接…", home.card.E0.text.toString())
         assertBoundOnlyToExistingService()
         StartupRouter.clearReturn(home)
         reply(true)
         reply(true)
         main.idle()
         assertEquals(listOf(false to "android"), home.entries)
+        assertEquals("点击开始连接", home.card.E0.text.toString())
+        assertEquals("正在启动 CarLife，请稍候…", home.O0.text.toString())
         assertTrue(home.K0.isEnabled)
         assertTrue(home.L0.isEnabled)
         assertEquals(1, app.unboundServiceConnections.size)
@@ -153,7 +293,10 @@ class AppleHandoffTest {
         home.K0.isEnabled = false
         HomePhoneSwitch.install(home)
         home.L0.performClick()
+        prompt().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
         main.idleFor(11, TimeUnit.SECONDS)
+        assertEquals("点击开始连接", home.card.E0.text.toString())
+        assertTrue(ShadowToast.getTextOfLatestToast().toString().contains("超时"))
         assertTrue(home.entries.isEmpty())
         assertFalse(StartupRouter.androidOwnsConnection(home))
         assertFalse(home.K0.isEnabled)

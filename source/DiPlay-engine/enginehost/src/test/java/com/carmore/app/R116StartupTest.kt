@@ -75,6 +75,23 @@ class R116StartupTest {
         assertNull(shadowOf(home).nextStartedActivity)
     }
 
+    @Test fun reselectingTheSameModeAfterForceStopReleasesTheGuardOnReturn() {
+        prefs.edit().putString("mode", "android").putString("stop_status", "running").commit()
+        val entry = HomeWirelessEntry(home)
+        entry.install()
+        try {
+            StartupRouter.applyIfNeeded(home)
+            assertEquals(listOf("android"), provider.selections)
+            assertTrue(StartupRouter.androidOwnsConnection(home))
+            prefs.edit().putString("mode", "").commit()
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertFalse(StartupRouter.androidOwnsConnection(home))
+            assertTrue(StartupRouter.suppressHomeRadio(home))
+        } finally {
+            entry.onActivityDestroyed(home)
+        }
+    }
+
     @Test fun refusalDoesNotOpenEitherPageOrFallBackToLastMode() {
         prefs.edit().putString("last_mode", "apple").commit()
         provider.deny = true

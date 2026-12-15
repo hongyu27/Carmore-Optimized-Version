@@ -1,6 +1,10 @@
-# V1.2 R2（116）源码入口
+# V1.2 R9（123）源码入口
 
-在线查看 [Android 工程](../source/DiPlay-engine) 和[合包工具](../source/src/scripts)，或下载 [V1.2 R2 引擎源码及合包工具](../delivery/V1.2-R2/CarMore-engine-source-V1.2-R2.zip)。构建步骤见[项目交接单](../项目交接单.md)。当前版的合包入口为 `source/src/scripts/update_r32_engine.py`，本目录下的旧版脚本仅供历史复现。
+[Android 工程](../source/DiPlay-engine) · [CarLife 修改工具](../source/carlife-phase2) · [构建和校验](../docs/V1.2-R9/BUILD.md) · [123 对应源码](../delivery/V1.2-R9/CarMore-engine-source-V1.2-R9.zip)
+
+当前入口为 `source/carlife-phase2/build.py`。使用原签名 116 为底包，读取 123 的入口 DEX，应用各阶段改动后核对完整程序。无需叠加旧补丁。
+
+## 历史版本 116
 
 [从两份源码包复现 116](../docs/V1.2-R2/BUILD.md)
 

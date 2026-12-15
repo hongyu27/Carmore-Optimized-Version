@@ -13,6 +13,7 @@ import android.provider.Settings
 import android.widget.Toast
 import java.io.File
 import java.lang.ref.WeakReference
+import java.util.UUID
 
 /** Routes the app to the start page selected in Settings → 启动时进入. */
 object StartupRouter {
@@ -83,6 +84,8 @@ object StartupRouter {
 
     private fun pending(context: Context) = File(context.filesDir, "android-start-pending")
     private fun closing(context: Context) = File(context.filesDir, "carplay-closing")
+    private var currentHome = WeakReference<Activity>(null)
+    private var selectedAndroid: String? = null
     @Volatile private var androidHome = WeakReference<Activity>(null)
 
     internal fun markClosing(context: Context): String {
@@ -99,14 +102,49 @@ object StartupRouter {
 
     internal fun appleClosing(context: Context) = validStamp(context, closing(context), ":diplay") != null
 
-    internal fun beginAndroid(context: Context) {
-        if (context is Activity) androidHome = WeakReference(context)
-        WirelessModeSwitch.cancel()
-        runCatching { writePrivateSnapshot(pending(context), stamp(context, "android")) }
+    internal fun claimHome(home: Activity) {
+        if (isCurrentHome(home)) return
+        currentHome = WeakReference(home)
+        val mode = home.getSharedPreferences("unified_mode", Context.MODE_PRIVATE).getString("mode", "")
+        selectedAndroid = if (mode == "android") pendingAndroid(home) else null
     }
 
-    internal fun endPending(context: Context) {
-        runCatching { pending(context).delete() }
+    internal fun isCurrentHome(home: Activity) = currentHome.get() === home
+
+    internal fun pendingAndroid(context: Context) = validStamp(context, pending(context), "")
+
+    internal fun modeChanged(home: Activity, android: Boolean) {
+        if (!isCurrentHome(home)) return
+        if (android) {
+            // Reuse the guard when the shell confirms the selection. A later clear
+            // must only end that request, even if another tap is already pending.
+            selectedAndroid = pendingAndroid(home) ?: beginAndroid(home)
+        } else {
+            selectedAndroid?.let { endPending(home, it) }
+            selectedAndroid = null
+        }
+    }
+
+    // Only the home process's main thread writes this marker. The projection process
+    // reads it, including while the home is waiting for an Apple release reply.
+    internal fun beginAndroid(home: Activity, afterRelease: String? = null): String? {
+        if (afterRelease != null && pendingAndroid(home) != afterRelease) return null
+        androidHome = WeakReference(home)
+        WirelessModeSwitch.cancel()
+        // Keep the 116 stamp fields readable. Two taps can have identical clock values.
+        // After a successful release give the same request a full shell bind window.
+        val id = afterRelease?.substringAfterLast(',') ?: UUID.randomUUID().toString()
+        val token = stamp(home, "android") + "," + id
+        return runCatching {
+            writePrivateSnapshot(pending(home), token)
+            token
+        }.getOrNull()
+    }
+
+    internal fun endPending(context: Context, token: String) {
+        // Keep androidHome until the page is destroyed. Cancelling a request must not
+        // let a passive Bluetooth event pull the user away from a manual return.
+        runCatching { pending(context).let { if (it.readText() == token) it.delete() } }
     }
 
     private fun modeCall(context: Context, method: String, arg: String? = null): Bundle? = runCatching {
@@ -132,16 +170,20 @@ object StartupRouter {
     // USB events arrive in :diplay. Do not rely on a SharedPreferences cache or
     // wake a stale engine. The pending guard also covers the pre-bind interval.
     internal fun androidOwnsConnection(context: Context): Boolean {
-        if (validStamp(context, pending(context), "") != null) return true
+        if (pendingAndroid(context) != null) return true
         return serviceRunning(context, "com.unifiedconnect.app.AndroidRuntimeService", ":carlife")
     }
 
     internal fun suppressHomeRadio(context: Context): Boolean =
         androidHome.get()?.let { it === context || it.applicationContext === context } == true ||
             context.getSharedPreferences("unified_mode", Context.MODE_PRIVATE).getString("mode", "") == "android" ||
-            validStamp(context, pending(context), "") != null || blockAutomaticEntry(context) || appleClosing(context)
+            pendingAndroid(context) != null || blockAutomaticEntry(context) || appleClosing(context)
 
     internal fun forgetHome(home: Activity) {
+        if (isCurrentHome(home)) {
+            currentHome.clear()
+            selectedAndroid = null
+        }
         if (androidHome.get() === home) androidHome.clear()
     }
 
@@ -235,15 +277,18 @@ object StartupRouter {
                 Toast.makeText(activity, "苹果连接仍在使用，请先断开再切换。", Toast.LENGTH_LONG).show()
                 return
             }
-            beginAndroid(activity)
-            val reply = modeCall(activity, "select", "android")
+            val token = beginAndroid(activity)
+            val reply = if (token != null) modeCall(activity, "select", "android") else null
             val ready = reply?.getBoolean("accepted") == true && reply.getString("mode") == "android"
             if (ready) {
+                // Re-selecting a stale "android" value after a force-stop does not
+                // fire a SharedPreferences change. Record the confirmed request too.
+                if (isCurrentHome(activity) && pendingAndroid(activity) == token) selectedAndroid = token
                 // The unmodified home now binds AndroidRuntimeService, waits for its
                 // ready reply, then opens CarLife once, just like a manual selection.
                 entry.action = Intent.ACTION_MAIN
             } else {
-                endPending(activity)
+                if (token != null) endPending(activity, token)
                 Toast.makeText(activity, "暂时无法启动 CarLife，请点安卓手机重试。", Toast.LENGTH_LONG).show()
             }
             CarPlayDiagnostics.event(activity, "startup android selected=$ready")

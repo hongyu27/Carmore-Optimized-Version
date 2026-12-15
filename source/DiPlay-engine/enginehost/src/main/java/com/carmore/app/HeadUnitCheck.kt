@@ -8,10 +8,11 @@ import android.content.pm.PackageManager
 import android.hardware.usb.UsbManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
-import android.media.MediaCodecList
+import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Environment
 import android.os.StatFs
 import com.shilapi.xcertplay.media.OpusEncoderSupport
 import com.shilapi.xcertplay.network.CarHotspotStatus
@@ -21,10 +22,14 @@ import java.util.Locale
 
 internal data class HeadUnitSection(val title: String, val rows: List<Pair<String, String>>)
 
-internal data class HeadUnitReport(val capturedAt: Long, val sections: List<HeadUnitSection>) {
+internal data class HeadUnitReport(
+    val capturedAt: Long,
+    val sections: List<HeadUnitSection>,
+    val title: String = "车机配置检查",
+) {
     // Export the displayed snapshot. No new measurements while the system picker is open.
     fun toText() = buildString {
-        appendLine("CarMore 车机配置检查")
+        appendLine("CarMore $title")
         appendLine(SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.ROOT).format(Date(capturedAt)))
         for (section in sections) {
             appendLine()
@@ -101,8 +106,7 @@ internal object HeadUnitCheck {
         ))
     }
 
-    private fun audioSupport(app: Context, audio: AudioManager?): HeadUnitSection {
-        val codecs = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }.getOrNull()
+    private fun audioSupport(app: Context, audio: AudioManager?, codecs: Array<MediaCodecInfo>?): HeadUnitSection {
         fun codec(mime: String, encoder: Boolean = false): Boolean? = runCatching {
             codecs?.any { it.isEncoder == encoder && it.supportedTypes.any { s -> s.equals(mime, true) } }
         }.getOrNull()
@@ -125,12 +129,18 @@ internal object HeadUnitCheck {
                 PackageManager.PERMISSION_GRANTED) "已授权" else "未授权" },
             "默认输出采样率" to property(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE, "Hz"),
             "默认缓冲区" to property(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER, "帧"),
+            "低延迟音频" to read {
+                if (app.packageManager.hasSystemFeature(PackageManager.FEATURE_AUDIO_LOW_LATENCY))
+                    "系统声明支持，实际延迟需试听" else "系统未声明，实际延迟需试听"
+            },
         ))
     }
 
     private fun wireless(app: Context): HeadUnitSection {
         val settings = runCatching { WirelessCarPlaySettings.read(app) }.getOrNull()
         val wifi = runCatching { app.getSystemService(WifiManager::class.java) }.getOrNull()
+        val adapter = runCatching { app.getSystemService(BluetoothManager::class.java)?.adapter }
+        val btEnabled = runCatching { adapter.getOrNull()?.isEnabled }.getOrNull()
         return HeadUnitSection("无线连接与播放偏好", listOf(
             "无线 CarPlay" to read { settings?.let { on(it.enabled) } },
             "已选方式" to read { settings?.let { if (it.useWifiDirect) "Wi-Fi 直连" else "车机热点" } },
@@ -149,7 +159,16 @@ internal object HeadUnitCheck {
                     }.distinct().joinToString("、", prefix = "缺少")
                 }
             },
-            "系统蓝牙开关" to read { app.getSystemService(BluetoothManager::class.java)?.adapter?.let { on(it.isEnabled) } },
+            "蓝牙适配器" to read { available(adapter.getOrThrow() != null) },
+            "系统蓝牙开关" to (btEnabled?.let(::on) ?: UNKNOWN),
+            // Only count existing bonds. Do not start discovery or export device identities.
+            "蓝牙配对数量" to read {
+                when (btEnabled) {
+                    true -> adapter.getOrNull()?.bondedDevices?.size?.let { "$it 个" }
+                    false -> "蓝牙已关闭，未统计"
+                    null -> null
+                }
+            },
             "车机热点状态" to read { CarHotspotStatus.isEnabled(app)?.let(::on) },
             "Wi-Fi 客户端" to read { wifi?.let { on(it.isWifiEnabled) } },
             "支持 5 GHz" to read { wifi?.let { yes(it.is5GHzBandSupported) } },
@@ -167,7 +186,7 @@ internal object HeadUnitCheck {
             "USB 主机能力" to read { available(app.packageManager.hasSystemFeature(PackageManager.FEATURE_USB_HOST)) },
             "可见 USB 设备" to read { devices?.let { "${it.size} 个" } },
             "苹果 USB 设备" to read { apple?.let { "${it.size} 个" } },
-            "应用 USB 授权" to read {
+            "苹果 USB 授权" to read {
                 when {
                     apple == null || manager == null -> null
                     apple.isEmpty() -> "未检测到苹果 USB 设备"
@@ -181,17 +200,13 @@ internal object HeadUnitCheck {
         "应用显示区域" to read { app.resources.displayMetrics.run { "$widthPixels × $heightPixels 像素" } },
         "逻辑密度" to read { "${app.resources.displayMetrics.densityDpi} dpi" },
         "画质 / 比例" to read { "${CarPlayQuality.read(app).title} / ${CarPlayDisplayScale.read(app)}%" },
-        "H.264 解码" to read {
-            available(MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { c ->
-                !c.isEncoder && c.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }
-            })
-        },
     ))
 
     @Suppress("DEPRECATION")
     private fun system(app: Context): HeadUnitSection {
         val service = runCatching { app.getSystemService(ActivityManager::class.java) }.getOrNull()
         return HeadUnitSection("车机系统", listOf(
+            "厂商" to read { modelField(Build.MANUFACTURER) },
             "型号" to read { modelField(Build.MODEL) },
             "硬件平台" to read { modelField(Build.HARDWARE) },
             "Android" to read { "${modelField(Build.VERSION.RELEASE)} · API ${Build.VERSION.SDK_INT}" },
@@ -204,6 +219,17 @@ internal object HeadUnitCheck {
             } },
             "低内存设备" to read { service?.let { yes(it.isLowRamDevice) } },
             "存储剩余" to read { mib(StatFs(app.filesDir.absolutePath).availableBytes) },
+            "外部存储状态" to read {
+                when (Environment.getExternalStorageState()) {
+                    Environment.MEDIA_MOUNTED -> "已挂载，可读写"
+                    Environment.MEDIA_MOUNTED_READ_ONLY -> "只读"
+                    Environment.MEDIA_UNMOUNTED -> "未挂载"
+                    Environment.MEDIA_REMOVED -> "未检测到"
+                    Environment.MEDIA_CHECKING -> "检查中"
+                    Environment.MEDIA_BAD_REMOVAL, Environment.MEDIA_UNMOUNTABLE -> "不可用"
+                    else -> null
+                }
+            },
         ))
     }
 
@@ -211,9 +237,10 @@ internal object HeadUnitCheck {
     fun scan(context: Context): HeadUnitReport {
         val app = context.applicationContext
         val audio = runCatching { app.getSystemService(AudioManager::class.java) }.getOrNull()
+        val codecs = DecoderInventory.regularCodecs()
         return HeadUnitReport(System.currentTimeMillis(), listOf(
-            RecentAudioCheck.read(app), androidAudio(audio), audioSupport(app, audio),
-            wireless(app), usb(app), display(app), system(app),
+            RecentAudioCheck.read(app), androidAudio(audio), audioSupport(app, audio, codecs),
+            wireless(app), usb(app), display(app), DecoderInventory.scan(codecs).section, system(app),
         ))
     }
 }

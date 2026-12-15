@@ -23,16 +23,16 @@ internal object AppleHandoff {
     private const val FAILED = 3
     private const val TOKEN = "hold"
     private const val DEADLINE = "until"
-    private const val TIMEOUT_MS = 10_000L
+    internal const val TIMEOUT_MS = 10_000L
 
     fun blockUsbEntry(context: Context, intent: Intent?): Boolean =
         (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED ||
             intent?.component?.className == "com.carmore.app.AppleUsbEntry") &&
             StartupRouter.androidOwnsConnection(context)
 
-    fun releaseForAndroid(home: Activity, done: (Boolean) -> Unit) {
-        val token = StartupRouter.heldToken(home)
-        if (token == null || home.isFinishing || home.isDestroyed) {
+    fun releaseForAndroid(home: Activity, token: String?, done: (Boolean) -> Unit) {
+        // Bind only for the exact hold the driver agreed to end.
+        if (token == null || home.isFinishing || home.isDestroyed || token != StartupRouter.heldToken(home)) {
             done(false)
             return
         }

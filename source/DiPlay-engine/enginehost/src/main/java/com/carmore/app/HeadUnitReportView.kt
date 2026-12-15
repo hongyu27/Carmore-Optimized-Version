@@ -71,14 +71,15 @@ internal class HeadUnitReportView(
 
     init {
         isFillViewport = true
-        contentDescription = "车机配置预览"
+        val carLife = state.page == CheckPage.CARLIFE
+        contentDescription = state.page.title + "预览"
         val body = group(true)
         body.setPadding(edge, gap, edge, edge)
         addView(body, MATCH_PARENT, WRAP_CONTENT)
         val header = group(false).apply { gravity = Gravity.CENTER_VERTICAL }
         header.addView(action(if (state.scanning) "取消" else "返回", !state.busy || state.scanning, click = back),
             LinearLayout.LayoutParams(dp(72), WRAP_CONTENT))
-        header.addView(label("车机配置检查", 21, ink, true).apply { setPaddingRelative(gap, 0, 0, 0) },
+        header.addView(label(state.page.title, 21, ink, true).apply { setPaddingRelative(gap, 0, 0, 0) },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         body.addView(header)
         val report = state.report
@@ -87,7 +88,7 @@ internal class HeadUnitReportView(
                 gravity = Gravity.CENTER_HORIZONTAL
                 topMargin = dp(44)
             })
-            body.addView(label("正在读取车机配置…", 16, muted).apply {
+            body.addView(label(if (carLife) "正在检查 CarLife 连接条件…" else "正在读取车机配置…", 16, muted).apply {
                 gravity = Gravity.CENTER
                 setPadding(0, gap, 0, 0)
             })
@@ -95,7 +96,7 @@ internal class HeadUnitReportView(
             val actions = group(false)
             actions.addView(action("重新检查", !state.busy, click = refresh),
                 LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
-            if (report != null) actions.addView(action("导出配置", !state.busy, true, save),
+            if (report != null) actions.addView(action(if (carLife) "导出结果" else "导出配置", !state.busy, true, save),
                 LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { marginStart = gap })
             if (widthDp >= 700 * scale) header.addView(actions, dp(280), WRAP_CONTENT)
             else body.addView(actions, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = gap })
@@ -105,7 +106,9 @@ internal class HeadUnitReportView(
             })
             if (report != null) {
                 val date = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(Date(report.capturedAt))
-                body.addView(label("$date  ·  只导出本页内容，含车机型号，不含原始日志。分享前请核对。", 13, muted)
+                val note = if (carLife) "只检查当前环境。插拔数据线后请点「重新检查」。授权不代表已投屏。"
+                    else "只导出本页内容，含车机型号，不含原始日志。分享前请核对。"
+                body.addView(label("$date  ·  $note", 13, muted)
                     .apply { setPadding(0, gap, 0, 0) })
                 val columns = group(false)
                 body.addView(columns)

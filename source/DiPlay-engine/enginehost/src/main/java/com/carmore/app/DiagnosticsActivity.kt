@@ -65,26 +65,41 @@ class DiagnosticsActivity : Activity() {
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(text)
         })
-        content.addView(Button(this).apply {
-            this.text = "车机配置检查"
-            textSize = 18f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(if (dark) bg else 0xFFFFFFFF.toInt())
-            background = GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
-                setColor(accent)
+        val config = resources.configuration
+        val stacked = config.screenWidthDp < 520 * config.fontScale.coerceAtLeast(1f)
+        val actions = LinearLayout(this).apply {
+            orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            isBaselineAligned = false
+        }
+        for (page in CheckPage.entries) {
+            val params = if (stacked) LinearLayout.LayoutParams(-1, -2) else LinearLayout.LayoutParams(0, -1, 1f)
+            if (actions.childCount > 0) {
+                if (stacked) params.topMargin = dp(10) else params.marginStart = dp(12)
             }
-            minimumHeight = dp(54)
-            setOnClickListener { checks.start() }
-        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
+            actions.addView(Button(this).apply {
+                this.text = page.title
+                isAllCaps = false
+                textSize = 18f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(if (dark) bg else 0xFFFFFFFF.toInt())
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    setColor(accent)
+                }
+                minimumHeight = dp(54)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                setOnClickListener { checks.start(page) }
+            }, params)
+        }
+        content.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
         content.addView(TextView(this).apply {
-            this.text = "查看系统、网络和声音配置。只在本机预览，不改设置，不自动保存。"
-            textSize = 13f
+            this.text = "查解码器和低延迟音频，点「车机配置检查」。安卓手机连不上，点「CarLife 连接检查」查看 USB 授权、网络和画面支持。检查不改设置，不自动保存。"
+            textSize = 14f
             setTextColor(secondary)
             setPadding(0, dp(8), 0, dp(20))
         })
 
-        sessionSwitch = switchRow("会话日志", "记录近期连接事件和资源使用情况。日志单独导出。",
+        sessionSwitch = switchRow("会话日志", "记录 CarPlay 连接和资源使用情况。CarLife 日志请在安卓手机页面的「Help」里保存。",
             CarPlayDiagnostics.enabled(this), surface, text, secondary, outline)
         sessionSwitch.setOnCheckedChangeListener { _, checked ->
             try {
@@ -118,7 +133,7 @@ class DiagnosticsActivity : Activity() {
         if (root.childCount > 1) root.removeViewAt(1)
         menu.visibility = if (checks.visible) View.GONE else View.VISIBLE
         if (!checks.visible) return
-        val preview = HeadUnitReportView(this, checks, { checks.back() }, { checks.start() }, ::pickDestination)
+        val preview = HeadUnitReportView(this, checks, { checks.back() }, { checks.start(checks.page) }, ::pickDestination)
         root.addView(preview)
         preview.setOnScrollChangeListener { _, _, y, _, _ -> checks.scrollY = y }
         val y = checks.scrollY
@@ -130,7 +145,7 @@ class DiagnosticsActivity : Activity() {
         val picker = Intent(Intent.ACTION_CREATE_DOCUMENT)
             .addCategory(Intent.CATEGORY_OPENABLE)
             .setType("text/plain")
-            .putExtra(Intent.EXTRA_TITLE, "CarMore-Check-${report.capturedAt}.txt")
+            .putExtra(Intent.EXTRA_TITLE, "CarMore-${checks.page.fileTag}-${report.capturedAt}.txt")
         if (runCatching { startActivityForResult(picker, REQUEST_CHECK) }.isFailure)
             checks.finishPicker(null, "车机未提供系统文件保存器，请重试。")
     }
@@ -239,6 +254,11 @@ class DiagnosticsActivity : Activity() {
     }
 }
 
+internal enum class CheckPage(val title: String, val fileTag: String, val scan: (Context) -> HeadUnitReport) {
+    HEAD_UNIT("车机配置检查", "Check", HeadUnitCheck::scan),
+    CARLIFE("CarLife 连接检查", "CarLife", CarLifeCheck::scan),
+}
+
 /** Only retains the application, work and preview across a configuration change. */
 internal class HeadUnitCheckSession(private val app: Context) {
     private val main = Handler(Looper.getMainLooper())
@@ -256,8 +276,16 @@ internal class HeadUnitCheckSession(private val app: Context) {
     val busy get() = worker != null || picking
     val visible get() = scanning || report != null || message.isNotEmpty()
 
-    fun start(scan: (Context) -> HeadUnitReport = { HeadUnitCheck.scan(it) }) {
+    var page = CheckPage.HEAD_UNIT
+        private set
+
+    fun start(target: CheckPage = CheckPage.HEAD_UNIT, scan: (Context) -> HeadUnitReport = target.scan) {
         if (busy || closed) return
+        if (page != target) {
+            report = null
+            scrollY = 0
+        }
+        page = target
         scanning = true
         message = ""
         run("carmore-check", { scan(app) }) { result ->
@@ -292,7 +320,7 @@ internal class HeadUnitCheckSession(private val app: Context) {
             val bytes = snapshot.toText().toByteArray(Charsets.UTF_8)
             val stream = app.contentResolver.openOutputStream(uri, "wt") ?: throw IOException()
             stream.use { it.write(bytes) }
-        }) { message = if (it.isSuccess) "配置已保存。" else "保存失败，请重试。" }
+        }) { message = if (it.isSuccess) "检查结果已保存。" else "保存失败，请重试。" }
     }
 
     private fun <T> run(name: String, work: () -> T, done: (Result<T>) -> Unit) {

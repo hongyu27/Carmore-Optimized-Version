@@ -1,16 +1,20 @@
-# 下载 CarMore V1.2 R2（116）
+# 下载 CarMore V1.2 R9（123）
 
-[最新发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.2-R2) · [图文教程](../INSTALL.md) · [问题与解决办法](../KNOWN_ISSUES.md) · [开发交接](../项目交接单.md)
+[最新发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.2-R9) · [图文教程](../INSTALL.md) · [问题与解决办法](../KNOWN_ISSUES.md) · [开发交接](../项目交接单.md)
 
 | 文件 | 用途 |
 | --- | --- |
-| [CarMore-V1.2-R2-Release.apk](V1.2-R2/CarMore-V1.2-R2-Release.apk) | 车主只需下载这一项。请使用安卓 7.0 及以上车机，停车后安装和测试。 |
-| [CarMore-engine-source-V1.2-R2.zip](V1.2-R2/CarMore-engine-source-V1.2-R2.zip) | 完整的 V1.2 R2 引擎工程、合包脚本及测试，不含原车机外壳与 CarLife 的完整源码。 |
-| [SHA256SUMS.txt](V1.2-R2/SHA256SUMS.txt) | 在本目录下进入 V1.2-R2 子目录运行 `sha256sum -c SHA256SUMS.txt`，或在 Windows 用 `Get-FileHash` 比对对应文件。 |
+| [CarMore-V1.2-R9-Release.apk](V1.2-R9/CarMore-V1.2-R9-Release.apk) | 车主只需下载这一项。请使用安卓 7.0 及以上车机，停车后安装和测试。 |
+| [CarMore-engine-source-V1.2-R9.zip](V1.2-R9/CarMore-engine-source-V1.2-R9.zip) | 完整的 V1.2 R9 引擎工程、合包脚本及测试，不含原车机外壳与 CarLife 的完整源码。 |
+| [SHA256SUMS.txt](V1.2-R9/SHA256SUMS.txt) | 在本目录下进入 V1.2-R9 子目录运行 `sha256sum -c SHA256SUMS.txt`，或在 Windows 用 `Get-FileHash` 比对对应文件。 |
 
-GitHub 发布页附带的 APK 和引擎源码包与本目录中 V1.2-R2 版本的文件一致。GitHub 自动生成的 Source code 附件是仓库快照。只取引擎时选上面的 engine-source 包，需要合包时保留 103 的安装包和参考源码。查看每一版的改动可直接读[代码补丁](../src/README.md)。
+GitHub 发布页附带的 APK 和引擎源码包与本目录中 V1.2-R9 版本的文件一致。GitHub 自动生成的 Source code 附件是仓库快照。只取引擎时选上面的 engine-source 包，需要合包时保留 103 的安装包和参考源码。查看每一版的改动可直接读[代码补丁](../src/README.md)。
 
-[从源码复现 116 并与正式包对照](../docs/V1.2-R2/BUILD.md) · [本版更新说明](../docs/V1.2-R2/RELEASE.md)
+[从源码复现 123 并与正式包对照](../docs/V1.2-R9/BUILD.md) · [本版更新说明](../docs/V1.2-R9/RELEASE.md)
+
+## 116 历史版本与构建底包
+
+[发布说明](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.2-R2) · [安装包](V1.2-R2/CarMore-V1.2-R2-Release.apk) · [引擎源码](V1.2-R2/CarMore-engine-source-V1.2-R2.zip) · [校验表](V1.2-R2/SHA256SUMS.txt)
 
 ## 115 历史版本
 

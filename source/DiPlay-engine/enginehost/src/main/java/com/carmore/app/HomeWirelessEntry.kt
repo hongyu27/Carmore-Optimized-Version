@@ -19,16 +19,14 @@ internal class HomeWirelessEntry(private val home: Activity) :
     private val decor = home.window.decorView
     private var resumed = false
     private var handled = false
+    private var dismissSwitchPrompt: (() -> Unit)? = null
     @Volatile private var visit = 0
     private val modes = home.getSharedPreferences("unified_mode", Context.MODE_PRIVATE)
     private val modeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == "mode") {
-            if (modes.getString("mode", "") == "android") {
-                StartupRouter.beginAndroid(home)
-            } else {
-                StartupRouter.endPending(home)
-                disarmLegacyResume()
-            }
+        if (key == "mode" && StartupRouter.isCurrentHome(home)) {
+            val android = modes.getString("mode", "") == "android"
+            StartupRouter.modeChanged(home, android)
+            if (!android) disarmLegacyResume()
         }
     }
 
@@ -43,7 +41,7 @@ internal class HomeWirelessEntry(private val home: Activity) :
     fun install() {
         disarmLegacyResume()
         modes.registerOnSharedPreferenceChangeListener(modeListener)
-        HomePhoneSwitch.install(home)
+        dismissSwitchPrompt = HomePhoneSwitch.install(home) { visit }
         home.application.registerActivityLifecycleCallbacks(this)
     }
 
@@ -70,6 +68,7 @@ internal class HomeWirelessEntry(private val home: Activity) :
 
     override fun onActivityResumed(activity: Activity) {
         if (activity !== home || resumed) return
+        StartupRouter.claimHome(home)
         resumed = true
         handled = false
         decor.viewTreeObserver.addOnWindowFocusChangeListener(this)
@@ -80,6 +79,7 @@ internal class HomeWirelessEntry(private val home: Activity) :
         if (activity !== home) return
         resumed = false
         visit++
+        dismissSwitchPrompt?.invoke()
         decor.removeCallbacks(check)
         decor.viewTreeObserver.removeOnWindowFocusChangeListener(this)
     }

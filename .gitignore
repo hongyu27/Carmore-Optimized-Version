@@ -30,3 +30,6 @@ key.properties
 keystore.properties
 release-signing.properties
 .env
+CarMore-Android-*.txt
+/source/carlife-phase2/tools/
+/source/carlife-phase2/out/

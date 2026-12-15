@@ -97,6 +97,44 @@ class R43DiagnosticsUiTest {
         } finally { controller.pause().stop().destroy() }
     }
 
+    @Test fun carLifeRefreshRotationExportAndBackNeverSwitchReports() {
+        val controller = Robolectric.buildActivity(DiagnosticsActivity::class.java).setup()
+        try {
+            val original = controller.get()
+            val logging = CarPlayDiagnostics.enabled(original)
+            original.button("CarLife 连接检查").performClick()
+            waitForWork(original.checks)
+            val first = requireNotNull(original.checks.report)
+            assertTrue(first.toText().startsWith("CarMore CarLife 连接检查"))
+            controller.recreate()
+            val a = controller.get()
+            assertEquals(first, a.checks.report)
+            a.button("重新检查").performClick()
+            waitForWork(a.checks)
+            val current = requireNotNull(a.checks.report)
+            assertNotSame(first, current)
+            assertTrue(current.toText().startsWith("CarMore CarLife 连接检查"))
+            assertFalse(current.toText().contains("CarPlay"))
+            val shadow = shadowOf(a)
+            assertNull(shadow.nextStartedActivity)
+            a.button("导出结果").performClick()
+            val picker = requireNotNull(shadow.nextStartedActivityForResult).intent
+            assertEquals(Intent.ACTION_CREATE_DOCUMENT, picker.action)
+            assertEquals("CarMore-CarLife-${current.capturedAt}.txt", picker.getStringExtra(Intent.EXTRA_TITLE))
+            val uri = Uri.parse("content://test/carlife")
+            val bytes = ByteArrayOutputStream()
+            shadowOf(a.contentResolver).registerOutputStream(uri, bytes)
+            shadow.receiveResult(picker, Activity.RESULT_OK, Intent().setData(uri))
+            waitForWork(a.checks)
+            assertArrayEquals(current.toText().toByteArray(), bytes.toByteArray())
+            a.onBackPressed()
+            a.button("车机配置检查").performClick()
+            waitForWork(a.checks)
+            assertTrue(requireNotNull(a.checks.report).toText().startsWith("CarMore 车机配置检查"))
+            assertEquals(logging, CarPlayDiagnostics.enabled(a))
+        } finally { controller.pause().stop().destroy() }
+    }
+
     @Test fun previewSurvivesRotationAndOnlyTheReviewedTextIsWrittenAfterRetry() {
         val controller = Robolectric.buildActivity(DiagnosticsActivity::class.java).setup()
         val expected = sample()
@@ -192,6 +230,13 @@ class R43DiagnosticsUiTest {
             assertTrue(report.canScrollVertically(1))
             assertTrue(a.button("重新检查").isEnabled && a.button("导出配置").isEnabled)
             for (section in expected.sections) assertTrue(a.button(section.title).isShown)
+            a.button("返回").performClick()
+            a.button("CarLife 连接检查").performClick()
+            waitForWork(a.checks)
+            capture("carlife")
+            assertTrue(a.button("导出结果").isEnabled)
+            assertTrue(a.button("CarLife 连接检查").isShown)
+            for (section in requireNotNull(a.checks.report).sections) assertTrue(a.button(section.title).isShown)
         } finally {
             controller.pause().stop().destroy()
             info.flags = flags
