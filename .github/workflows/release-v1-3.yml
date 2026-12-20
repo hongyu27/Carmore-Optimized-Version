@@ -1,0 +1,45 @@
+name: Attach verified CarMore V1.3 downloads
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    if: github.repository == 'hongyu27/Carmore-Optimized-Version' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the pinned tag and attach only missing files to the 124 draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=v1.3
+          commit=f289439d69c51f7fbad206d6714c16b4621f801a
+          release="repos/$GITHUB_REPOSITORY/releases/489779671"
+          gh api "$release" | jq -e --arg tag "$tag" --arg sha "$commit" \
+            '.tag_name == $tag and .target_commitish == $sha and .draft == true'
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git fetch --filter=blob:none --no-tags --depth=1 origin "refs/tags/$tag"
+          test "$(git rev-parse FETCH_HEAD)" = "$commit"
+          files=(CarMore-V1.3-Release.apk CarMore-engine-source-V1.3.zip CarMore-124-Optimizations.md CarMore-124-Test.md CarMore-124-Reply.txt SHA256SUMS.txt)
+          for file in "${files[@]}"; do
+            git show "$commit:delivery/V1.3/$file" > "$file"
+          done
+          echo '362fbbc1d4d88fc069d26b9512bac4961a7d7ea30eb80c10e014b0f1eb2146c7  SHA256SUMS.txt' | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+          for file in "${files[@]}"; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            asset="$(gh api "$release/assets" | jq -r --arg name "$file" '.[] | select(.name == $name) | .id')"
+            if [ -z "$asset" ]; then
+              gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "$file"
+            fi
+            gh api "$release/assets" | jq -e --arg name "$file" --arg hash "$digest" \
+              'any(.[]; .name == $name and .state == "uploaded" and .digest == $hash)'
+          done
