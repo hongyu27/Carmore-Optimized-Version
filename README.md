@@ -21,7 +21,7 @@
   <a href="KNOWN_ISSUES.md">排查手册</a>
 </p>
 
-[老车机优化](#为老车机做了哪些优化) · [安装与连接](#安装与连接) · [手机车联对照表](#安卓手机车联应用对照表) · [日常使用](#日常使用) · [常见问题](#常见问题排查)
+[老车机优化](#为老车机做了哪些优化) · [安装与连接](#安装与连接) · [CarLife 手机支持表](#carlife-手机支持表) · [日常使用](#日常使用) · [常见问题](#常见问题排查)
 
 ## 为老车机做了哪些优化
 
@@ -52,14 +52,11 @@
 
 **车机开热点还是开 Wi-Fi？** 用 CarLife 热点或 CarPlay「车机热点」时，车机开热点。选 CarPlay「Wi-Fi 直连」时，车机开 Wi-Fi。换连接方式前先结束当前投屏，避免中途断网。
 
-## 安卓手机车联应用对照表
+<a name="安卓手机车联应用对照表"></a>
 
-小米、REDMI 可以先找 **CarWith**，OPPO、一加、真我找 **Car+ 车联**，vivo、iQOO 找 **Jovi InCar**。打开后查看手机是否支持百度 CarLife 或 CarLife+。
+## CarLife 手机支持表
 
-<details>
-<summary><strong>展开查看各品牌车联应用和支持的协议</strong></summary>
-
-CarMore 的安卓入口使用 CarLife，重点看表中的「百度 CarLife / CarLife+」一列。其他协议仅供对照。
+**用 CarMore 请看「百度 CarLife / CarLife+」这一列。** 先找到手机品牌，再到手机上打开对应的车联应用。其他协议仅供对照。
 
 | 手机厂商 | 车联应用 | ICCOA Carlink | **百度 CarLife / CarLife+** | 亿连 CarbitLink | ICCE / HiCar |
 | --- | --- | :---: | :---: | :---: | :---: |
@@ -74,8 +71,6 @@ CarMore 的安卓入口使用 CarLife，重点看表中的「百度 CarLife / Ca
 | 联想 moto、拯救者 | Moto Auto | ✅ | — | — | — |
 
 ✅ 支持　·　— 未列为支持　·　⚠️ 需核对具体机型。实际可用功能以手机型号、系统版本和车联应用为准。
-
-</details>
 
 ## 日常使用
 
