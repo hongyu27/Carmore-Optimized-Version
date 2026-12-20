@@ -1,55 +1,65 @@
 <p align="center">
-  <img src="docs/V1.3/cover.svg" width="100%" alt="CarMore V1.3 · 安卓车机互联，支持 CarPlay 与 CarLife">
+  <img src="docs/V1.2-R9/icon.png" width="88" height="88" alt="CarMore 应用图标">
 </p>
 
 <h1 align="center">CarMore 车机互联</h1>
 
 <p align="center">
-  <strong>V1.3（124）</strong>　·　建议 Android 7.0 及以上　·　支持同签名覆盖升级
+  <strong>专为中低配和老款安卓车机优化</strong><br>
+  精简多余功能，简化连接步骤，优先保证投屏稳定、操作跟手。<br>
+  iPhone 用 CarPlay，安卓手机用 CarLife。
 </p>
 
 <p align="center">
-  <a href="https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.3/CarMore-V1.3-Release.apk"><strong>下载车机安装包 APK</strong></a>　 ·　
-  <a href="https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.3">发布说明</a>　 ·　
-  <a href="INSTALL.md">图文教程</a>　 ·　
-  <a href="KNOWN_ISSUES.md">排查问题</a>
+  <strong>V1.3（124）</strong>　·　建议车机使用安卓 7.0 及以上系统　·　免费使用
 </p>
 
-把手机上的导航和音乐带到安卓车机。停车后下载上方 APK，装在车机上。打开 CarMore，选「苹果手机」或「安卓手机」。已经装过旧版的车主可直接点「更新」，保留配对和设置。
+<p align="center">
+  <a href="https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.3/CarMore-V1.3-Release.apk"><strong>下载车机安装包 APK</strong></a>　·
+  <a href="https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.3">版本更新</a>　·
+  <a href="INSTALL.md">图文教程</a>　·
+  <a href="KNOWN_ISSUES.md">排查手册</a>
+</p>
 
-## 选好接法，再出发
+[老车机优化](#为老车机做了哪些优化) · [安装与连接](#安装与连接) · [手机车联对照表](#安卓手机车联应用对照表) · [日常使用](#日常使用) · [常见问题](#常见问题排查)
 
-| 手机 | 插数据线 | 无线 |
-| --- | --- | --- |
-| iPhone · CarPlay | [USB 优先](INSTALL.md#有线-carplay)，连接后在手机确认 | 先配对蓝牙，再选[车机热点或 Wi-Fi 直连](INSTALL.md#无线-carplay) |
-| 安卓 · CarLife | [USB 直连](INSTALL.md#carlife-有线直连)，允许车机访问设备 | [车机开热点](INSTALL.md#carlife-热点)，手机加入后从 CarLife 或 CarWith 发起 |
+## 为老车机做了哪些优化
 
-**车机开热点还是开 Wi-Fi？** CarLife 热点和 CarPlay 热点都用车机热点。CarPlay 直连用车机 Wi-Fi。只有一个无线网卡的车机通常需要二选一。换手机请先点「切换手机」，避免中途切掉正在用的网络。
+- **精简多余功能。** 去掉 DiPlay 单独的启动入口和原版菜单，保留 CarPlay 连接引擎。重复的车机检测也合到了一处。车机只装一个 CarMore 就能连两种手机。
+- **简化连接步骤。** 设好启动页，打开 CarMore 就能直接进入常用手机的连接页。iPhone 插线优先走 USB，无线记住上次选的接法。安卓手机退出投屏后，线不用拔，点「有线重连」即可。
+- **减轻老车机负担。** 不主动分屏，不加耗性能的背景特效。CarPlay 默认 30 帧，画质可按车机能力自动选。CarLife 拖地图时会合并积压的移动指令，保留按下、双指变化和松手动作。
+- **减少断音和意外断连。** CarPlay 用 Wi-Fi 直连听歌，遇到音乐数据跟不上播放速度时，会多缓冲一小段。CarLife 投屏时暂停苹果端的自动切网，重连后拦住上一轮的超时任务，减少刚连上又断开的情况。
 
-## V1.3 重点改了什么
+| 首页选手机 | 线不拔，点「有线重连」 |
+| :---: | :---: |
+| ![CarMore 首页的苹果手机和安卓手机入口](docs/V1.2-R9/home.png) | ![安卓有线页左下角的有线重连按钮](docs/V1.2-R9/wired.png) |
 
-| 你会遇到的情况 | 这一版的处理 | 建议先试 |
-| --- | --- | --- |
-| 直连听歌时断时续 | 单独调整 Wi-Fi 直连音乐预存，发生断音风险后补足余量。记录来包间隔和迟到情况 | 先播本地歌曲，再一边听歌一边拖图。热点和 USB 可作对照 |
-| 想让地图拖动更顺 | CarPlay 可选 30 或 60 帧，结合硬解和内存选尺寸。车机配置检查可看近期收到和提交的帧率 | 默认 30 帧。先试自动画质和 60 帧，彻底断开再连 |
-| 启动后上下留黑边 | 首次连接时短暂等待系统栏收起，按可用窗口等比显示。保留固定栏，触控跟随画面 | 对照 USB 超清 60 帧和 30 帧，看四边和底栏 |
-| 主动退出 CarLife 后又被拉起 | 有线、无线共同记住退出。手机找车只提示，点确认才连接 | 有线点「有线重连」，无线点「无线重连」或「确认连接」 |
-| 从车机桌面回来还要多点一次 | 重新打开时检查仍在后台保持的苹果投屏，能接回原会话就直接返回 | 主动选后台保持后仍可留在首页操作 |
+<sub>上图为 V1.2 R9 操作示意，方便对照按钮位置。</sub>
 
-**实车验证进度**　上版 B9560 实测发现直连音乐卡顿，USB 60 帧一轮上下各留 24 像素。V1.3 的改动已做电脑检查，实际听感、连续帧率、黑边和退出后的长时间表现仍要上车确认。手机发来的帧数、车机解码能力和屏幕刷新率都会影响结果。
+## 安装与连接
 
-[查看全部优化项目](docs/V1.3/CarMore-124-Optimizations.md)　·　[15 项停车测试](docs/V1.3/CarMore-124-Test.md)　·　[下载手机填写版](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.3/CarMore-124-Reply.txt)
+**停车后，把 APK 装到安卓车机上。** 用 U 盘把安装包拷到车机，打开文件管理器，点安装包。已装同签名旧版可直接选「更新」，保留配对和设置。[查看安装条件](KNOWN_ISSUES.md#老车机能不能装)
 
-## 常用操作
+### iPhone 连接 CarPlay
 
-- **切歌或导航声音不对**　检查[无线音乐设置](INSTALL.md#无线音乐设置)。要听 CarPlay 自己的声音，关闭「用原车蓝牙播放」。导航压低音乐支持六档。
-- **车机配置偏低**　选「设置 → 画质调节 → 自动」。若仍发热或拖图不顺，试流畅档和 30 帧。字太小可单独调显示比例。
-- **手机连热点后无法上网**　车机没有外网时，请在手机选择继续使用移动数据，或在手机端断开该热点。车机无法替手机选上网线路。
-- **暂停手机找车提醒**　点「暂不连接」。点「恢复手机请求」只恢复提示。手机已取消 CarWith 时，需从手机重新发起。
+- **[插线连接](INSTALL.md#有线-carplay)**　解锁 iPhone，用数据线接车机 USB 数据口。点「苹果手机」，按两边的提示允许连接。
+- **[无线连接](INSTALL.md#无线-carplay)**　拔掉数据线，打开 iPhone 蓝牙和 Wi-Fi。车机进入「设置 → 无线 CarPlay」，启用无线连接，配对蓝牙并选好「首选 iPhone」。选择「车机热点」或「Wi-Fi 直连」，回首页点「苹果手机」。
+
+### 安卓手机连接 CarLife
+
+- **[插线连接](INSTALL.md#carlife-有线直连)**　打开手机上的 CarLife 或兼容的车联应用。车机点「安卓手机 → 有线」，接上 USB 数据线，按提示授权。
+- **[热点连接](INSTALL.md#carlife-热点)**　车机点「安卓手机 → 热点」。打开车机热点，让手机加入，再从手机上的 CarLife 或 CarWith 发起连接。
+
+**车机开热点还是开 Wi-Fi？** 用 CarLife 热点或 CarPlay「车机热点」时，车机开热点。选 CarPlay「Wi-Fi 直连」时，车机开 Wi-Fi。换连接方式前先结束当前投屏，避免中途断网。
 
 ## 安卓手机车联应用对照表
 
-**用 CarMore 请先看「百度 CarLife / CarLife+」这一列。** 比如小米、REDMI 用户，可以先在手机上找到 CarWith。表中列的是手机端的车联能力，CarMore 的安卓入口使用 CarLife，其他协议仅供对照。
+小米、REDMI 可以先找 **CarWith**，OPPO、一加、真我找 **Car+ 车联**，vivo、iQOO 找 **Jovi InCar**。打开后查看手机是否支持百度 CarLife 或 CarLife+。
+
+<details>
+<summary><strong>展开查看各品牌车联应用和支持的协议</strong></summary>
+
+CarMore 的安卓入口使用 CarLife，重点看表中的「百度 CarLife / CarLife+」一列。其他协议仅供对照。
 
 | 手机厂商 | 车联应用 | ICCOA Carlink | **百度 CarLife / CarLife+** | 亿连 CarbitLink | ICCE / HiCar |
 | --- | --- | :---: | :---: | :---: | :---: |
@@ -65,11 +75,62 @@
 
 ✅ 支持　·　— 未列为支持　·　⚠️ 需核对具体机型。实际可用功能以手机型号、系统版本和车联应用为准。
 
-## 源码和版本
+</details>
+
+## 日常使用
+
+| 想做什么 | 在车机上怎么操作 |
+| --- | --- |
+| [打开就进常用手机页](INSTALL.md#启动和返回首页) | 在「设置 → 启动时进入」选苹果或安卓。下次完全退出再打开时生效。车机通电是否自动打开应用由系统决定。 |
+| 暂时离开 CarPlay | 按返回选「后台保持」，先回 CarMore 首页，连接最多保留约 10 分钟。再从车机桌面打开 CarMore 时，会尝试回到仍连接的原画面。 |
+| [换另一部手机](INSTALL.md#两部手机怎么切换) | 苹果在后台保持时，点「安卓手机」并确认切换。从安卓换回苹果，在 CarLife 点「切换手机」，再点「苹果手机」。 |
+| [退出 CarLife 后再连](KNOWN_ISSUES.md#carlife-退出后怎样恢复) | 主动退出后停在连接页，插线或手机反复找车都不会自动投屏。想继续用，点「有线重连」或「无线重连」。手机发来请求时，点「确认连接」才会连接。 |
+| [导航时调低音乐](INSTALL.md#导航播报时压低音乐) | CarPlay 在「设置 → 导航播报时压低音乐」选六档之一。[CarLife](INSTALL.md#carlife-导航音量) 在「安卓手机 → Help → 语音与音频」调节，双音轨下有五档。 |
+
+## 常见问题排查
+
+**老车机拖地图卡，或者字太小**
+
+CarPlay 先用「自动」画质和 30 帧。仍然卡就改「流畅」，最高 960 × 540。看不清路名时，单独把「显示比例」调到 110% 或 120%，不用提高画质。想试 60 帧，可先看「设置 → 诊断与日志 → 车机配置检查」。更改画质或帧率后，选「彻底断开」再连。[查看画质设置](INSTALL.md#画质与大小)
+
+**安卓手机插上只充电**
+
+解锁手机，在 USB 通知里试选「文件传输」。车机点「安卓手机 → Help → USB 设备 → 扫描」。仍看不到手机时，换能传数据的线或另一个 USB 数据口。[继续排查 USB](KNOWN_ISSUES.md#carlife-一直等-usb-连接)
+
+**iPhone 蓝牙连上了，没进入 CarPlay**
+
+确认已经选好「首选 iPhone」。想在蓝牙重连时自动进入，打开「首页蓝牙自动连接」，让 CarMore 首页停在最前面。蓝牙已经连着时，直接点「苹果手机」即可。[查看自动连接条件](INSTALL.md#蓝牙连上后自动进入)
+
+**CarLife 无线退出后，手机还连着热点**
+
+手机仍在等连接时，退出后约两分钟内可点「无线重连」。手机已取消 CarWith 时，请从手机重新发起。「恢复手机请求」只恢复提示。车机热点没有外网时，可在手机上选择使用移动数据，或断开该热点。[无线重连说明](INSTALL.md#carlife-热点)
+
+<details>
+<summary><strong>无线 CarPlay 有画面，音乐没声音</strong></summary>
+
+打开「设置 → 无线 CarPlay → 音乐播放」，将「声音输出」选为「CarPlay 增强」，关闭「用原车蓝牙播放」。保留蓝牙连接，选「彻底断开」结束投屏再连一次，出画面后手动点播放。习惯用原车蓝牙听歌的车主，可按原来的声音来源选择。
+
+![无线音乐设置，已选 CarPlay 增强](docs/R43/audio-car.png)
+
+[无线音乐设置](INSTALL.md#无线音乐设置) · [检查声音走哪条通道](INSTALL.md#怎样确认音乐走哪条通道)
+
+</details>
+
+## 测试进度与待测项目
+
+V1.3 已完成电脑端构建、签名和界面检查。以下项目还需实车确认，上一版的实测记录仅供对照。
+
+- **CarPlay**　对照 Wi-Fi 直连、车机热点和 USB 的音乐表现。重点看直连是否还断音、切歌是否延迟，以及 B9560 上 60 帧拖图是否流畅、画面上下是否还有黑边。
+- **CarLife**　从车机和手机分别主动退出，再试留线、换 USB 口、手机重复找车和重开应用，确认没有手动点击就不恢复投屏。
+- **长时间使用**　有线、无线分开连续投屏至少 60 分钟，检查切回前台、触控、断开后的声音和后台稳定性。
+
+[优化清单](docs/V1.3/CarMore-124-Optimizations.md) · [15 项停车测试](docs/V1.3/CarMore-124-Test.md) · [手机填写版](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.3/CarMore-124-Reply.txt) · [如何保存日志](INSTALL.md#遇到问题怎样反馈)
+
+## 项目声明与许可
+
+当前发布版为 [V1.3（124）](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.3)，沿用原包名和 R18 签名。合包使用原签名的 V1.2 R2（116）。
 
 [构建与核验](docs/V1.3/BUILD.md) · [Android 工程](source/DiPlay-engine) · [CarLife 合包工具](source/carlife-phase2) · [源码 ZIP](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.3/CarMore-engine-source-V1.3.zip) · [SHA-256](delivery/V1.3/SHA256SUMS.txt) · [历次更新](CHANGELOG.md) · [历史下载](delivery/README.md)
-
-当前发布版为 V1.3（124），沿用 R18 证书及原包名。由 V1.2 R9（123）的双投屏测试版继续开发，合包只使用原签 116。历史版本和本轮实车验收分开记录。
 
 CarPlay 引擎基于 [DiPlay](https://github.com/shihabal3amri/DiPlay)，引擎及衍生修改沿用 [GPL-3.0](LICENSES/GPL-3.0.txt)。独立编写的文档和工具适用[仓库许可](LICENSE)。原车机外壳和 CarLife SDK 归各自权利人所有，未提供完整原工程。
 
