@@ -331,6 +331,8 @@ class AndroidMediaSink(
     private val mtkDecoderTuningEnabled: Boolean = false,
     /** Opt-in (#946): navigation prompts request duckable focus while the iPhone ducks audio. Needs [audioFocusEnabled]. */
     navigationPromptAudioFocus: Boolean = false,
+    /** Only the host's Wi-Fi Direct CarPlay music path opts in. */
+    private val directMusicRecovery: Boolean = false,
 ) : MediaSink {
     // Each downlink publishes its own reference; a mic must match that stream and sample rate.
     private val callEchoReferences = ConcurrentHashMap<AudioStreamId, EchoReference>()
@@ -389,6 +391,26 @@ class AndroidMediaSink(
     // Native codec work and waits never run under this lock.
     private val videoOwnershipLock = Any()
     private var videoClosed = false
+
+    // The decoder can outlive the activity during a background hand-off. Keep only
+    // the dimensions while detached, so a new owner can immediately restore the fit.
+    @Volatile var mainPicture = MainPicture(videoWidth, videoHeight)
+        private set
+    @Volatile var onMainPictureChanged: (() -> Unit)? = null
+    // The stream owns setVideoDiagnosticHandler for its first frame and replaces it
+    // on every SETUP. Keep the host's passive main-screen observer independent.
+    @Volatile var onMainVideoDiagnostic: ((String) -> Unit)? = null
+
+    private fun mainOutput(decoder: VideoDecoder, format: MediaFormat) {
+        val next = MainPicture.from(format) ?: return
+        val notify = synchronized(videoOwnershipLock) {
+            if (videoClosed || videoDecoders[MAIN_SCREEN_TYPE] !== decoder || next == mainPicture) return
+            mainPicture = next
+            onMainPictureChanged
+        }
+        notify?.invoke()
+    }
+
     private val videoReleasedListeners = ArrayList<() -> Unit>()
     // Closed decoders whose workers may still hold a codec on a surface until they exit; a surface
     // detach also waits for them.
@@ -672,7 +694,15 @@ class AndroidMediaSink(
     }
 
     override fun onAudioRtp(id: AudioStreamId, format: AudioFormat, rtp: ByteArray, sample: Int) {
-        audioRenderer(id, format).submit(rtp, sample)
+        // Both real-time and buffered music deliver onAudioStarted before their first packet.
+        // Only that callback may open or reconfigure music. A late packet must not take the
+        // new track down or recreate a renderer after stop. Leave call echo setup unchanged.
+        val renderer = if (format.audioType == "media") {
+            val current = audioRenderers[id] ?: return
+            if (current.format != format) return
+            current
+        } else audioRenderer(id, format)
+        renderer.submit(rtp, sample)
     }
 
     override fun onAudioStopped(id: AudioStreamId) {
@@ -799,6 +829,8 @@ class AndroidMediaSink(
         AmbientMusicController.closeSink(ambientSinkToken)
         synchronized(videoOwnershipLock) {
             videoClosed = true
+            onMainPictureChanged = null
+            onMainVideoDiagnostic = null
             videoDecoders.entries.toList().forEach { (type, decoder) -> retire(type, decoder) }
             synchronized(mirrorLock) {
                 mirrorDecoders.values.forEach(VideoDecoder::close)
@@ -848,9 +880,15 @@ class AndroidMediaSink(
         videoHeight,
         preferSoftwareHevcDecoder,
         requestKeyFrame = { requestVideoRecovery(type) },
-        report = { videoDiagnosticHandlers[type]?.invoke(it) },
+        reportToSink = { owner, message ->
+            videoDiagnosticHandlers[type]?.invoke(message)
+            if (type == MAIN_SCREEN_TYPE && statsLabel == null && videoDecoders[type] === owner) {
+                onMainVideoDiagnostic?.let { observer -> runCatching { observer(message) } }
+            }
+        },
         statsLabel = statsLabel,
         onExit = ::onVideoDecoderExit,
+        onOutput = if (type == MAIN_SCREEN_TYPE && statsLabel == null) ::mainOutput else null,
         // Only the main screen goes to the host's SurfaceView; mirrors and the cluster keep their path.
         pacingDelayNanos = if (type == MAIN_SCREEN_TYPE && statsLabel == null) videoPacingDelayMillis * 1_000_000L else 0L,
         operatingRate = videoOperatingRate(type, statsLabel, mainVideoFrameRate),
@@ -892,6 +930,9 @@ class AndroidMediaSink(
             echoReference = echoReference,
             voiceFilter = callVoiceFilter && format.audioType == TELEPHONY_AUDIO_TYPE,
         ).also {
+            if (directMusicRecovery && DirectMusicRefill.accepts(format.audioType, format.payloadType)) {
+                it.directMusic = DirectMusicWindow()
+            }
             it.setNavigationAttenuationDb(navigationAttenuationDb)
             if (format.audioType == TELEPHONY_AUDIO_TYPE) it.onRoutedToEarpiece = { moveCallToLoudspeaker(id) }
             audioRenderers[id] = it
@@ -1041,11 +1082,12 @@ private class VideoDecoder(
     private val height: Int,
     private val preferSoftwareHevcDecoder: Boolean,
     private val requestKeyFrame: () -> Unit,
-    private val report: (String) -> Unit,
+    private val reportToSink: (VideoDecoder, String) -> Unit,
     statsLabel: String? = null,
     pacingDelayNanos: Long = 0L,
     /** Called on the worker as its last step, after it has released its codec. */
     private val onExit: (VideoDecoder) -> Unit = {},
+    private val onOutput: ((VideoDecoder, MediaFormat) -> Unit)? = null,
     operatingRate: Int = 0,
     /** Set [vendorLowLatencyKeys] on the tuned configure attempts. */
     private val vendorLowLatency: Boolean = false,
@@ -1061,6 +1103,8 @@ private class VideoDecoder(
     private val framesAtOnce: Boolean = false,
     private val mtkDecoderTuningEnabled: Boolean = false,
 ) : Closeable {
+    private fun report(message: String) = reportToSink(this, message)
+
     private val pacer = FramePacer()
     private val pacingDelay = if (pacingDelayNanos > 0) PacingDelay(pacingDelayNanos) else null
     // Per queued presentation time (decode thread only): when it was queued, and whether it is a paced
@@ -1223,11 +1267,13 @@ private class VideoDecoder(
                             lastKeyFrameRequestNs = System.nanoTime()
                             requestKeyFrame()
                         }
-                        is VideoJob.Resync -> recover("video queue overflow")
+                        // Overflow already evicted the old chain before this marker. A new IDR
+                        // may be waiting behind it, even when the sender is now showing a still.
+                        is VideoJob.Resync -> recover("video queue overflow", discardChain = false)
                         null -> Unit
                     }
                     if (outputThread == null) decoder?.let(::drainOutput)
-                    stats.logIfDue()?.let(report)
+                    stats.logIfDue()?.let { report(it) }
                     if (referenceChain.needsKeyFrame && lastConfig != null && outputSurface != null) requestKeyFrameIfDue()
                 } catch (error: Exception) {
                     onJobFailure(job?.javaClass?.simpleName ?: "drain", error)
@@ -1690,6 +1736,7 @@ private class VideoDecoder(
                 queuedSlot = (queuedSlot + 1) % queuedPresentationUs.size
             }
             codec.queueInputBuffer(index, 0, annexB.size, presentationUs, 0)
+            stats.onSubmitted()
             referenceChain.onQueued()
         } else {
             recover("video frame exceeded codec input capacity")
@@ -1698,13 +1745,13 @@ private class VideoDecoder(
         if (outputThread == null) drainOutput(codec)
     }
 
-    private fun recover(reason: String) {
+    private fun recover(reason: String, discardChain: Boolean = true) {
         Log.w(TAG, "Video recovery: $reason; waiting for keyframe")
         stats.onRecovery()
         report("recovery: $reason; waiting for keyframe")
         // Recreate with codec-specific data: flush can discard CSD before the first output.
         releaseDecoder()
-        queue.discardCurrentChain()
+        if (discardChain) queue.discardCurrentChain()
         referenceChain.reset()
         requestKeyFrameIfDue()
     }
@@ -1777,6 +1824,7 @@ private class VideoDecoder(
     }
 
     private fun logOutputFormat(format: MediaFormat) {
+        onOutput?.let { callback -> runCatching { callback(this, format) } }
         report("output format requested=${width}x${height} " +
             "coded=${format.intOrNull(MediaFormat.KEY_WIDTH)}x${format.intOrNull(MediaFormat.KEY_HEIGHT)} " +
             "crop=${format.intOrNull("crop-left")},${format.intOrNull("crop-top")}," +
@@ -1885,6 +1933,26 @@ internal object VideoRecoveryFrameAge {
             } == true
 }
 
+/** MediaCodec crop-right and crop-bottom are inclusive. Never use the buffer stride. */
+data class MainPicture(val width: Int, val height: Int) {
+    companion object {
+        internal fun from(format: MediaFormat): MainPicture? {
+            val w = format.intOrNull(MediaFormat.KEY_WIDTH) ?: return null
+            val h = format.intOrNull(MediaFormat.KEY_HEIGHT) ?: return null
+            if (w !in 16..8192 || h !in 16..8192) return null
+            val x = format.intOrNull("crop-left")
+            val y = format.intOrNull("crop-top")
+            val right = format.intOrNull("crop-right")
+            val bottom = format.intOrNull("crop-bottom")
+            if (x == null && y == null && right == null && bottom == null) return MainPicture(w, h)
+            if (x == null || y == null || right == null || bottom == null ||
+                x !in 0 until w || y !in 0 until h || right !in x until w || bottom !in y until h ||
+                right - x < 15 || bottom - y < 15) return null
+            return MainPicture(right - x + 1, bottom - y + 1)
+        }
+    }
+}
+
 private fun MediaFormat.intOrNull(key: String): Int? =
     if (!containsKey(key)) {
         null
@@ -1982,13 +2050,19 @@ private class AudioRenderer(
     @Volatile private var running = true
     @Volatile private var started = false
     private var codec: MediaCodec? = null
+    // Only the audio worker drains its codec. Do not allocate a new descriptor every idle poll.
+    private var decoderOutputInfo: MediaCodec.BufferInfo? = null
     private var track: AudioTrack? = null
     @Volatile private var navigationAttenuationDb = 0
     private var appliedNavigationAttenuationDb: Int? = null
     private var pcm = ByteArray(64 * 1024)
     private var playbackStarted = false
     private var prebufferBytes = 0
+    private var prebufferChunkBytes = PREBUFFER_WRITE_CHUNK_BYTES
     private var startThresholdBytes = 0
+    // Set by the sink before publishing the renderer or starting its worker.
+    var directMusic: DirectMusicWindow? = null
+    private var directRefill: DirectMusicRefill? = null
     private var fadeApplied = false
     private var droppedPacketsLogged = false
     private var firstAacPayloadLogged = false
@@ -2050,6 +2124,7 @@ private class AudioRenderer(
         val now = System.nanoTime()
         if (started) {
             activity?.onPacket()
+            directMusic?.packet(rtp)
             packetsReceived.incrementAndGet()
             val previous = lastArrivalNs.getAndSet(now)
             if (previous != 0L) maxArrivalGapMs.accumulateAndGet((now - previous) / 1_000_000L, ::maxOf)
@@ -2203,25 +2278,43 @@ private class AudioRenderer(
         val plan = MediaAudioBuffer.plan(selection.channel == AudioChannel.MEDIA,
             format.sampleRate, format.channels, minBuffer, mediaBufferMillis)
         bytesPerSecond = format.sampleRate * frameBytes
+        val direct = directMusic != null && selection.channel == AudioChannel.MEDIA
+        val trackBytes = if (direct) maxOf(plan.trackBufferBytes, MediaAudioBuffer.plan(
+            true, format.sampleRate, format.channels, minBuffer, DirectMusicRefill.RECOVERY_MS).trackBufferBytes)
+            else plan.trackBufferBytes
+        // A vendor may reject a larger allocation. Retry the same route at its original size.
+        fun sizedTrack(build: (Int) -> AudioTrack): AudioTrack {
+            if (trackBytes == plan.trackBufferBytes) return build(trackBytes)
+            return LegacyAudioFallback.build(
+                createLegacy = { build(trackBytes) },
+                isInitialized = { it.state == AudioTrack.STATE_INITIALIZED },
+                release = { it.release() },
+                createFallback = { build(plan.trackBufferBytes) },
+            )
+        }
+        fun usageTrack() = sizedTrack { size ->
+            AudioTrack.Builder()
+                .setAudioAttributes(attributes)
+                .setAudioFormat(pcmFormat(encoding, channelMask))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setBufferSizeInBytes(size)
+                .build()
+        }
         val built: AudioTrack
         var routeLabel: String
         diagnosticStage = "track-build"
         if (streamOverride == 0) {
             attributes = audioAttributesFor(selection)
             routeLabel = "usage"
-            built = AudioTrack.Builder()
-                .setAudioAttributes(attributes)
-                .setAudioFormat(pcmFormat(encoding, channelMask))
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes(plan.trackBufferBytes)
-                .build()
+            built = usageTrack()
         } else {
             val streamType = streamOverride
             routeLabel = "streamType=$streamType"
             built = LegacyAudioFallback.build(
                 createLegacy = {
-                    AudioTrack(streamType, format.sampleRate, channelMask, encoding,
-                        plan.trackBufferBytes, AudioTrack.MODE_STREAM)
+                    sizedTrack { size ->
+                        AudioTrack(streamType, format.sampleRate, channelMask, encoding, size, AudioTrack.MODE_STREAM)
+                    }
                 },
                 isInitialized = { it.state == AudioTrack.STATE_INITIALIZED },
                 release = { it.release() },
@@ -2231,12 +2324,7 @@ private class AudioRenderer(
                     actualLegacyStreamType = null
                     Log.w(TAG, "streamType=$streamType rejected by this ROM; falling back to usage-based track")
                     attributes = audioAttributesFor(selection)
-                    AudioTrack.Builder()
-                        .setAudioAttributes(attributes)
-                        .setAudioFormat(pcmFormat(encoding, channelMask))
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .setBufferSizeInBytes(plan.trackBufferBytes)
-                        .build()
+                    usageTrack()
                 },
             )
         }
@@ -2257,7 +2345,18 @@ private class AudioRenderer(
         trackAttributes = audioTrackAttributesForFocus(built, attributes)
         diagnosticStage = "track-capacity"
         val capacityBytes = built.bufferSizeInFrames * frameBytes
-        startThresholdBytes = MediaAudioBuffer.startBytesFor(plan.startBytes, capacityBytes, PREBUFFER_WRITE_CHUNK_BYTES)
+        // Even a partial PCM packet can be followed by a full blocking write before play().
+        // Keep that last chunk within half the granted capacity, aligned to a complete frame.
+        if (capacityBytes > 0) {
+            prebufferChunkBytes = minOf(PREBUFFER_WRITE_CHUNK_BYTES,
+                (capacityBytes / frameBytes / 2).coerceAtLeast(1) * frameBytes)
+        }
+        startThresholdBytes = MediaAudioBuffer.startBytesFor(plan.startBytes, capacityBytes, prebufferChunkBytes)
+        if (direct) {
+            directRefill = DirectMusicRefill.create(format.audioType, format.payloadType, startThresholdBytes,
+                capacityBytes, bytesPerSecond, prebufferChunkBytes)
+            directRefill?.let { startThresholdBytes = it.firstBytes }
+        }
         // Only music plays long enough for the clocks to drift apart; calls keep their echo reference exact.
         clockTrim = if (mappedChannel == AudioChannel.MEDIA) MediaClockTrim(format.sampleRate, (startThresholdBytes / frameBytes).toLong(),
             measuresTarget = true) else null
@@ -2539,7 +2638,7 @@ private class AudioRenderer(
 
     private fun drainCodec(codec: MediaCodec) {
         diagnosticStage = "decoder-output"
-        val info = MediaCodec.BufferInfo()
+        val info = decoderOutputInfo ?: MediaCodec.BufferInfo().also { decoderOutputInfo = it }
         while (running) {
             diagnosticStage = "decoder-output"
             val index = codec.dequeueOutputBuffer(info, 0)
@@ -2618,7 +2717,7 @@ private class AudioRenderer(
             val writeLength = if (playbackStarted) {
                 length - written
             } else {
-                minOf(length - written, PREBUFFER_WRITE_CHUNK_BYTES)
+                minOf(length - written, prebufferChunkBytes)
             }
             val writeStarted = System.nanoTime()
             diagnosticStage = "track-write"
@@ -2650,7 +2749,8 @@ private class AudioRenderer(
             if (playbackStarted) trimClock(track)
             if (!playbackStarted) {
                 prebufferBytes += count
-                if (prebufferBytes >= startThresholdBytes) {
+                if (prebufferBytes >= startThresholdBytes &&
+                    (rebufferCount == 0 || directRefill?.ready(prebufferBytes, lastPcmWriteNs) != false)) {
                     startPlayback(track)
                     Log.i(TAG, "audio playback started type=${format.payloadType}")
                 }
@@ -2667,7 +2767,9 @@ private class AudioRenderer(
     }
 
     private fun startPlayback(track: AudioTrack) {
+        if (!running) return
         diagnosticStage = "track-play"
+        directRefill?.reset()
         underrunsAtPlaybackStart = track.underrunCount
         headAtPlaybackStart = track.playbackHeadPosition
         clockTrim?.measureAgain()
@@ -2740,8 +2842,10 @@ private class AudioRenderer(
 
     private fun maintainPlaybackBuffer() {
         val track = track ?: return
+        val head = track.playbackHeadPosition
+        if (playbackStarted) directMusic?.sample(bufferProgress.queuedBytes(head))
         if (bufferProgress.shouldRebuffer(mappedChannel == AudioChannel.MEDIA, playbackStarted,
-                track.underrunCount > underrunsAtPlaybackStart, queue.isEmpty(), track.playbackHeadPosition,
+                track.underrunCount > underrunsAtPlaybackStart, queue.isEmpty(), head,
                 startThresholdBytes / 2L)) {
             // The hardware buffer has starved below the recovery floor. Pause without flushing
             // or discarding PCM, then use the configured start threshold again when music resumes.
@@ -2756,13 +2860,18 @@ private class AudioRenderer(
             if (rebufferPauseReportCount < MAX_REBUFFER_REPORTS) {
                 rebufferPauseReportCount++
                 val retainedMs = if (bytesPerSecond > 0) prebufferBytes * 1000L / bytesPerSecond else 0L
-                report("Audio: rebuffer paused audioType=${format.audioType} rebufferCount=$rebufferCount retainedMs=$retainedMs")
+                val extra = directRefill?.let { " directTargetMs=${it.targetBytes * 1000L / bytesPerSecond}" }.orEmpty()
+                report("Audio: rebuffer paused audioType=${format.audioType} rebufferCount=$rebufferCount retainedMs=$retainedMs$extra")
             }
         }
         // A short final burst may never reach the start threshold. Play it after a bounded wait.
-        if (!playbackStarted && prebufferBytes > 0 && queue.isEmpty() &&
-            System.nanoTime() - lastPcmWriteNs >= BUFFER_TAIL_WAIT_NS) {
-            startPlayback(track)
+        if (!playbackStarted && prebufferBytes > 0) {
+            val now = System.nanoTime()
+            val refillReady = rebufferCount > 0 && prebufferBytes >= startThresholdBytes &&
+                directRefill?.ready(prebufferBytes, now) == true
+            if (refillReady || (queue.isEmpty() && now - lastPcmWriteNs >= BUFFER_TAIL_WAIT_NS)) {
+                startPlayback(track)
+            }
         }
     }
 
@@ -2781,13 +2890,13 @@ private class AudioRenderer(
             lastPlaybackHeadFrames = current
             previous?.let { (current - it) and 0xffff_ffffL }
         }
-        val queuedFrames = playbackHeadFrames?.let { (totalWrittenFrames - it).coerceAtLeast(0L) }
+        val queuedFrames = playbackHeadFrames?.let { bufferProgress.queuedBytes(it.toInt()) / frameBytes }
         // A route decided before the listener was added reaches no callback; the stats see it.
         if (mappedChannel == AudioChannel.PHONE) runCatching { checkCallRoute(currentTrack?.routedDevice) }
         // "PHONE " marks the iPhone's own log lines, which the report drops, and it dropped every
         // call's playback line with it (#647).
         val channelName = if (mappedChannel == AudioChannel.PHONE) "CALL" else mappedChannel?.name
-        val line = "audio stats audioType=${format.audioType} channel=$channelName " +
+        val line = "audio stats audioType=${format.audioType} channel=$channelName payloadType=${format.payloadType} " +
             "routeType=${currentTrack?.routedDevice?.type ?: -1} codec=${format.codec} " +
             "trackState=${currentTrack?.state ?: -1} playState=${currentTrack?.playState ?: -1} " +
             "sampleRate=${currentTrack?.sampleRate ?: format.sampleRate} " +
@@ -2805,6 +2914,12 @@ private class AudioRenderer(
             "playbackRate=${clockTrim?.rate ?: -1} ended=$force"
         Log.i(STATS_TAG, line)
         report(line)
+        if (mappedChannel == AudioChannel.MEDIA && currentTrack != null) {
+            directMusic?.let {
+                report(it.report(format.payloadType, format.sampleRate, currentTrack.bufferSizeInFrames * frameBytes,
+                    directRefill?.targetBytes ?: startThresholdBytes, bytesPerSecond, force))
+            }
+        }
         if (format.codec != AudioCodecKind.LPCM) {
             // Keep this separate: the exported diagnostic recorder caps each line at 700 characters.
             val decoderLine = "Audio: decoder stats audioType=${format.audioType} codec=${format.codec} " +
@@ -2851,10 +2966,18 @@ private class AudioRenderer(
         return source
     }
 
+    private fun pauseAndFlush(track: AudioTrack) {
+        try { track.pause() } catch (_: Exception) { /* best effort */ }
+        try { track.flush() } catch (_: Exception) { /* best effort */ }
+    }
+
     @Synchronized
     private fun release() {
         NavigationPlayback.close(navigationPlaybackToken)
         AmbientMusicController.closeRenderer(ambientRendererToken)
+        // Discard the larger Direct reserve before a slow decoder stop can play the old tail.
+        val direct = directMusic != null
+        if (direct) track?.let(::pauseAndFlush)
         abandonAudioFocus()
         val codec = codec
         this.codec = null
@@ -2875,16 +2998,7 @@ private class AudioRenderer(
         if (track != null) {
             routingListener?.let { listener -> runCatching { track.removeOnRoutingChangedListener(listener) } }
             routingListener = null
-            try {
-                track.pause()
-            } catch (_: Exception) {
-                // Best effort.
-            }
-            try {
-                track.flush()
-            } catch (_: Exception) {
-                // Best effort.
-            }
+            if (!direct) pauseAndFlush(track)
             try {
                 track.release()
             } catch (_: Exception) {

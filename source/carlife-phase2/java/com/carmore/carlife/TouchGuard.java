@@ -80,7 +80,7 @@ public final class TouchGuard {
     /** windowContainer is non-null only for the Activity's window-relative fallback. */
     public MotionEvent filter(MotionEvent event, View windowContainer, int left, int top,
                               int width, int height, int containerW, int containerH,
-                              int encodedW, int encodedH) {
+                              int encodedW, int encodedH, boolean modern) {
         int action = event.getActionMasked();
         int index = event.getActionIndex();
         int count = event.getPointerCount();
@@ -95,7 +95,12 @@ public final class TouchGuard {
         boolean valid = starts && encodedW > 0 && encodedH > 0
                 && inside(event.getX(index) - dx, left, width, containerW)
                 && inside(event.getY(index) - dy, top, height, containerH);
+        // The multi-touch wire has only X/Y and pointerX/pointerY. Sending
+        // ACTION_POINTER_DOWN(2) with two points leaves the peer out of sync.
+        // Reject only the extra contact; keep its ID out until the next DOWN.
+        if (modern && action == MotionEvent.ACTION_POINTER_DOWN && Integer.bitCount(active) >= 2) return null;
         int selected = select(action, event.getPointerId(index), valid);
+        if (action == MotionEvent.ACTION_DOWN) TouchTiming.received(event.getEventTime(), selected != 0);
         if (selected == 0) return null;
 
         int kept = 0;

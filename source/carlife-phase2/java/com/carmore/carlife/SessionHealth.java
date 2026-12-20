@@ -7,11 +7,11 @@ import java.io.File;
 
 /** Passive snapshot on the existing diagnostics worker. No retained app objects. */
 public final class SessionHealth {
-    private static long epoch, since, next;
-    private static int mode;
+    private static long epoch, since, next, closedAt;
+    private static int mode, idleCheck;
     private static boolean active, pending;
-    private final long ticket, age;
-    private final int transport;
+    private final long ticket, age, idleMs;
+    private final int transport, check;
     private final boolean live;
     private boolean consumed;
     private int initialized, playing, unknown, codec, workers, sender, page, channels;
@@ -21,12 +21,15 @@ public final class SessionHealth {
         age = now - since;
         transport = mode;
         live = active;
+        check = live ? 0 : idleCheck;
+        idleMs = live ? 0 : now - closedAt;
     }
 
     public static synchronized void open(int type) {
         ++epoch;
         since = next = SystemClock.elapsedRealtime();
         mode = type;
+        TouchTiming.open(type);
         active = true;
         pending = false;
     }
@@ -35,7 +38,9 @@ public final class SessionHealth {
         if (!active) return;
         active = false;
         pending = true;
-        next = SystemClock.elapsedRealtime() + 5000;
+        closedAt = SystemClock.elapsedRealtime();
+        idleCheck = 1;
+        next = closedAt + 5000;
     }
 
     public static synchronized SessionHealth due() {
@@ -110,10 +115,18 @@ public final class SessionHealth {
                 + " threads=" + count("/proc/self/task") + " fds=" + count("/proc/self/fd")
                 + " tracks=" + initialized + " playing=" + playing + " unknown=" + unknown
                 + " codec=" + codec + " videoThreads=" + workers + " sender=" + sender
-                + " page=" + page + " channels=" + channels + Move123.summary();
+                + " page=" + page + " channels=" + channels + Move123.summary() + TouchTiming.summary()
+                + (live ? "" : " idleMs=" + idleMs + " check=" + check);
         // A reconnect during any of the reads above invalidates this sample.
         synchronized (SessionHealth.class) {
-            return ticket == epoch && active == live ? line : null;
+            if (ticket != epoch || active != live) return null;
+            // One extra idle tick only for residual resources. A reconnect clears pending.
+            if (!live && check == 1 && (initialized + unknown + codec + workers + sender + channels > 0)) {
+                idleCheck = 2;
+                pending = true;
+                next = Math.max(closedAt + 15000, closedAt + idleMs + 5000);
+            }
+            return line;
         }
     }
 }

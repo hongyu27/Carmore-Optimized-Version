@@ -7,7 +7,8 @@ from pathlib import Path
 def clicks(body, view, mode, handled, held=False):
     """Follow the click dispatcher's integer branches to its actual connection calls."""
     lines = [s.strip() for s in body.splitlines() if s.strip() and not s.strip().startswith(('.', '#'))]
-    results = {'getId()I': view, 'K()I': mode, 'cmRetryWired()Z': handled, 'held()Z': held}
+    results = {'getId()I': view, 'K()I': mode, 'cmRetryWired()Z': handled,
+               'cmRetryWireless()Z': handled, 'held()Z': held}
     registers, calls = {}, []
     pc = 0
     for _ in range(len(lines)):
@@ -26,7 +27,13 @@ def clicks(body, view, mode, handled, held=False):
                 calls.append('auto')
             elif target == 'cmRetryWired()Z':
                 calls.append('retry')
+            elif target == 'cmRetryWireless()Z':
+                calls.append('wireless')
             elif target == 'cmChoose()V':
+                calls.append('consent')
+            elif target == 'cmChooseTransport(I)V':
+                modeArg = re.search(r'\{([^}]+)\}', op)[1]
+                assert registers[modeArg] == 1, 'Only hotspot and wireless retry enter transport selection'
                 calls.append('consent')
             elif target not in results and 'Lta1;->' not in op:
                 raise AssertionError(op)
@@ -60,12 +67,31 @@ def verify(root):
             assert clicks(click, button, 0, True, held) == ['retry'], 'Wired retry must consume the click'
             assert clicks(click, button, 0, False, held) == ['retry', 'consent', ('select', 0, 0)]
     assert clicks(click, wired, 1, True) == ['consent', ('select', 0, 0)]
-    assert clicks(click, hotspot, 0, True) == ['consent', ('select', 1, 0)]
-    assert clicks(click, retry, 1, True) == ['auto']
-    assert clicks(click, retry, 1, True, held=True) == ['consent', ('select', 1, 0)]
+    if 'cmWirelessWaiting' in methods or '->cmRetryWireless()Z' in click:
+        for button, mode in ((hotspot, 0), (hotspot, 1), (retry, 1)):
+            for held in (False, True):
+                assert clicks(click, button, mode, True, held) == ['wireless']
+                assert clicks(click, button, mode, False, held) == ['wireless', 'consent', ('select', 1, 0)]
+        assert '->cmRetryWireless()Z' not in page.replace(click, '')
+        assert '->cmWirelessWaiting()Z' in methods['N']
+        assert 'WirelessPrompt;->unbind(' in methods['q']
+        assert 'WirelessPrompt;->refresh(' in methods['v']
+        for method, action in (('J', 'bind'), ('cmWirelessWaiting', 'refresh')):
+            body = methods[method]
+            assert body.index('WirelessPrompt;->' + action + '(') < body.index('->cmListenWireless()V')
+            assert '->cmChoose(' not in body
+        assert methods['J'].index('->cmListenWireless()V') < methods['J'].index('Lv00;->k(')
+        assert '->cmWirelessWaiting()Z' in (root / 'bd.smali').read_text(encoding='utf-8')
+        assert '->cmWirelessWaiting()Z' in (root / 'CarMoreProjectionRecovery.smali').read_text(encoding='utf-8')
+    else:
+        # Unmodified 123 releases still route the old Wi-Fi retry button to N.
+        assert clicks(click, hotspot, 0, True) == ['consent', ('select', 1, 0)]
+        assert clicks(click, retry, 1, True) == ['auto']
+        assert clicks(click, retry, 1, True, held=True) == ['consent', ('select', 1, 0)]
     for passive in (0x7f0a00eb, 0x7f0a01a0):
         prefix=click.split('    const v0, '+hex(passive))[1].split('    return-void')[0]
         assert '->cmChoose(' not in prefix
+        assert '->cmRetryWireless(' not in prefix
     assert '->cmRetryWired()Z' not in page.replace(click, '')
     for name in ('J', 'N'):
         assert '->cmRestoreAllowed()Z' in methods[name]

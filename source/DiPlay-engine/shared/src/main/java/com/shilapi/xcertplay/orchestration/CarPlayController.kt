@@ -110,6 +110,7 @@ import com.shilapi.xcertplay.transport.NcmFunctionDiscovery
 import com.shilapi.xcertplay.transport.NcmUsbBridge
 import java.io.Closeable
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.net.InetAddress
 import java.net.Inet6Address
 import java.net.NetworkInterface
@@ -348,6 +349,8 @@ class CarPlayController(
     @Volatile private var wirelessMediaPeer: BluetoothDevice? = null
     @Volatile private var accessoryAddressOrigin = "unknown"
     @Volatile private var wifiScanPause: WifiScanPause? = null
+    /** One bounded result per Direct setup attempt, independent of raw transport logging. */
+    @Volatile var directScanPauseListener: ((Boolean, String) -> Unit)? = null
     @Volatile private var bonjour: CarPlayBonjour? = null
     private val wirelessResourceLock = Any()
     private val wirelessFailureReported = AtomicBoolean(false)
@@ -678,8 +681,20 @@ class CarPlayController(
     private class PendingMove(val session: AirPlaySession, var contacts: List<AirPlayContact>)
 
     private val touchLock = Any()
-    private var lastTouch: List<AirPlayContact>? = null
+    private var touchOwner: WeakReference<AirPlaySession>? = null
+    private var pressedPointers = 0
     private var pendingMove: PendingMove? = null
+
+    private fun deliverTouch(session: AirPlaySession, contacts: List<AirPlayContact>) {
+        if (closed || session.isClosed) return
+        if (activeSession === session) {
+            session.sendTouch(contacts)
+        } else if (contacts.none { it.down }) {
+            // End a held drag at the old phone's last reported position. Never replay
+            // its queued movement or redirect its release to the replacement phone.
+            session.sendTouch(emptyList())
+        }
+    }
 
     /**
      * A move keeps the same fingers down. Behind a slow write it replaces the move still waiting in
@@ -690,9 +705,22 @@ class CarPlayController(
         val session = activeSession ?: return false
         return try {
             synchronized(touchLock) {
-                val isMove = contacts.isNotEmpty() && contacts.all { it.down } &&
-                    lastTouch?.filter { it.down }?.map { it.id }?.toSet() == contacts.map { it.id }.toSet()
-                lastTouch = contacts
+                if (closed || activeSession !== session || session.isClosed) return false
+                // Android pointer ids are 0..31. A mask avoids building lists and sets
+                // for every map drag and remains valid when pointer indices swap.
+                var pointers = 0
+                var allDown = contacts.isNotEmpty()
+                for (i in contacts.indices) {
+                    val contact = contacts[i]
+                    if (contact.id !in 0..31) {
+                        allDown = false
+                        pointers = 0
+                        break
+                    }
+                    if (contact.down) pointers = pointers or (1 shl contact.id) else allDown = false
+                }
+                val sameOwner = touchOwner?.get() === session
+                val isMove = sameOwner && allDown && pointers == pressedPointers
                 val pending = pendingMove
                 if (isMove && pending != null && pending.session === session) {
                     pending.contacts = contacts
@@ -700,7 +728,7 @@ class CarPlayController(
                 }
                 if (!isMove) {
                     pendingMove = null
-                    touchExecutor.execute { session.sendTouch(contacts) }
+                    touchExecutor.execute { deliverTouch(session, contacts) }
                 } else {
                     val move = PendingMove(session, contacts)
                     touchExecutor.execute {
@@ -708,11 +736,13 @@ class CarPlayController(
                             if (pendingMove === move) pendingMove = null
                             move.contacts
                         }
-                        session.sendTouch(latest)
+                        deliverTouch(session, latest)
                     }
                     // Set only after execute() accepted the task, and still under touchLock, which the task needs to start.
                     pendingMove = move
                 }
+                if (!sameOwner) touchOwner = WeakReference(session)
+                pressedPointers = pointers
             }
             true
         } catch (_: Exception) {
@@ -2897,10 +2927,15 @@ class CarPlayController(
         // Settings → Connection lets a driver keep the car's automatic joining, e.g. for the phone's hotspot (#755).
         if (!appContext.getSharedPreferences("xcertplay_airplay", android.content.Context.MODE_PRIVATE)
                 .getBoolean("wifi_direct_scan_pause", true)) {
-            if (wifiScanPause == null) debugLog("Wi-Fi scan pause off in Settings; the car keeps searching and joining networks")
+            if (wifiScanPause == null) {
+                debugLog("Wi-Fi scan pause off in Settings; the car keeps searching and joining networks")
+                runCatching { directScanPauseListener?.invoke(false, "setting-off") }
+            }
             return@synchronized
         }
-        (wifiScanPause ?: WifiScanPause(appContext, ::debugLog).also { wifiScanPause = it }).pause()
+        (wifiScanPause ?: WifiScanPause(appContext, ::debugLog, onResult = { paused, reason ->
+            if (!closed) directScanPauseListener?.invoke(paused, reason)
+        }).also { wifiScanPause = it }).pause()
     }
 
     private fun selectWirelessBluetoothDevice(adapter: BluetoothAdapter): BluetoothDevice {

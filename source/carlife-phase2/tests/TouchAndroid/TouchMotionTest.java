@@ -30,7 +30,16 @@ public class TouchMotionTest {
     }
 
     MotionEvent run(MotionEvent e) {
-        return guard.filter(e, null, 0, 40, 1280, 720, 1280, 800, 1280, 720);
+        return guard.filter(e, null, 0, 40, 1280, 720, 1280, 800, 1280, 720, true);
+    }
+
+    @Test public void legacyDetectorStillReceivesAllValidContacts() {
+        MotionEvent[] stream = {event(0, 50), event(261, 50, 740), event(517, 50, 740, 100),
+                event(3, 50, 740, 100)};
+        for (MotionEvent e : stream) {
+            assertSame(e, guard.filter(e, null, 0, 40, 1280, 720, 1280, 800, 1280, 720, false));
+            e.recycle();
+        }
     }
 
     @Test public void pinch() {
@@ -71,7 +80,7 @@ public class TouchMotionTest {
             @Override public void getLocationInWindow(int[] xy) {xy[0]=15;xy[1]=25;}
         };
         MotionEvent source = event(0,65);
-        MotionEvent result = guard.filter(source,container,0,40,1280,720,1280,800,1280,720);
+        MotionEvent result = guard.filter(source,container,0,40,1280,720,1280,800,1280,720,true);
         assertEquals(40f,result.getY(),0f);
         assertEquals(315f,result.getX(),0f);
         assertEquals(65f,source.getY(),0f);

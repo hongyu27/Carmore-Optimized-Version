@@ -53,6 +53,7 @@ class WirelessSettingsActivity : Activity() {
     private var foreground = false
     private var manualAction = false
     private var switching = false
+    private var switchId = 0
     private var pendingPermission: Boolean? = null
     private var switchHint: String? = null
 
@@ -192,6 +193,7 @@ class WirelessSettingsActivity : Activity() {
     }
 
     private fun startModeSwitch(askPermission: Boolean = true) {
+        val id = ++switchId
         val direct = selection.useWifiDirect
         manualAction = false
         switching = true
@@ -201,7 +203,7 @@ class WirelessSettingsActivity : Activity() {
         renderSelection()
         WirelessModeSwitch.request(this, direct) { result ->
             runOnUiThread {
-                if (isFinishing || isDestroyed || !selection.enabled || direct != selection.useWifiDirect)
+                if (isFinishing || isDestroyed || id != switchId || !selection.enabled || direct != selection.useWifiDirect)
                     return@runOnUiThread
                 switching = false
                 if (result == RadioResult.PERMISSION_REQUIRED && askPermission &&
@@ -217,13 +219,15 @@ class WirelessSettingsActivity : Activity() {
                     pendingPermission = null
                 }
                 switchHint = when {
+                    result == RadioResult.CANCELLED -> "已取消本次网络切换。如正在使用 CarLife，请先切换手机，再试一次。"
                     result == RadioResult.READY && direct -> "车机 Wi-Fi 已开启，可以使用 Wi-Fi 直连。"
                     result == RadioResult.READY -> null
                     result == RadioResult.UNSUPPORTED && direct -> SetupIssue.DIRECT_UNAVAILABLE.hint
                     direct -> "未能打开 Wi-Fi。点这里进入系统设置，关闭热点后打开 Wi-Fi。"
                     else -> "未能打开热点。点这里进入系统设置，手动打开车机热点。"
                 }
-                manualAction = result != RadioResult.READY && !(direct && result == RadioResult.UNSUPPORTED)
+                manualAction = result != RadioResult.READY && result != RadioResult.CANCELLED &&
+                    !(direct && result == RadioResult.UNSUPPORTED)
                 renderSelection()
                 if (result == RadioResult.READY && !direct) probeHotspot()
             }
@@ -248,6 +252,7 @@ class WirelessSettingsActivity : Activity() {
             return false
         }
         if (!selection.enabled) {
+            switchId++
             WirelessModeSwitch.cancel()
             switching = false
             pendingPermission = null

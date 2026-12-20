@@ -52,7 +52,12 @@ internal object CarPlayDiagnostics {
     private fun bluetoothReceiverState(app: Context) = runCatching {
         val adapter = app.getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter
         // BluetoothProfile.A2DP_SINK is not exposed in the public SDK.
-        adapter?.getProfileConnectionState(11)
+        try {
+            adapter?.getProfileConnectionState(11)
+        } catch (_: SecurityException) {
+            // A permission revoked during a session is not a disconnect.
+            null
+        }
     }.getOrNull()
 
     fun bluetoothReceiverConnected(app: Context) =

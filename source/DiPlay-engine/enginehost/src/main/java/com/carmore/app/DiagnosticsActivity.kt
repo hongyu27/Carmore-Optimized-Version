@@ -233,7 +233,8 @@ class DiagnosticsActivity : Activity() {
         })
         val switch = Switch(this).apply {
             isChecked = checked
-            gravity = Gravity.END
+            minimumHeight = dp(48)
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
         }
         row.addView(switch)
         val params = LinearLayout.LayoutParams(

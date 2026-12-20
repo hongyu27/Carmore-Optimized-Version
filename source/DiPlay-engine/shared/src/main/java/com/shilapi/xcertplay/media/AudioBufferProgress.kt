@@ -10,9 +10,14 @@ internal class AudioBufferProgress(private val frameBytes: Int) {
 
     fun queuedBytes(rawHead: Int): Long {
         val head = rawHead.toLong() and 0xffff_ffffL
-        playedFrames += (head - lastHead) and 0xffff_ffffL
+        val advance = (head - lastHead) and 0xffff_ffffL
+        // A transient zero or stale reading must not consume an entire 32-bit wrap.
+        // Accept a real wrap only when we have actually written that much PCM.
+        val pending = writtenBytes - playedFrames * frameBytes
+        if (advance * frameBytes > pending) return pending
+        playedFrames += advance
         lastHead = head
-        return (writtenBytes - playedFrames * frameBytes).coerceAtLeast(0)
+        return pending - advance * frameBytes
     }
 
     fun shouldRebuffer(isMedia: Boolean, playing: Boolean, underrunSinceStart: Boolean,

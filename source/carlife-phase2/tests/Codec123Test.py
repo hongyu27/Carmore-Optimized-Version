@@ -90,7 +90,13 @@ class Readback(unittest.TestCase):
                      'const/4 v1, 0x0', 'iput-object v1, p0, '+FIELD,
                      '->I:Z', '->r:I', '->s:I', '->n:I', '->m:I',
                      'if-eqz v0,', 'const/4 v1, 0x1', 'invoke-static {v0, v1}, '+CLOSE)
-        self.assertEqual(1, body.count('iput-object'))
+        # Allow only the matching development observer to be cleared together
+        # with the codec. The official path must still perform exactly one store.
+        writes = [line.strip() for line in body.splitlines() if "iput-object" in line]
+        expected = ["iput-object v1, p0, "+FIELD]
+        if "->cmBindOutput(" in self.text:
+            expected.append("iput-object v1, p0, Lb70;->cmOutput:Lcom/carmore/carlife/DecodedOutput;")
+        self.assertEqual(expected, writes)
         self.assertNotIn('iput', body.split(CLOSE)[1])
 
     def test_failed_creation_or_start(self):

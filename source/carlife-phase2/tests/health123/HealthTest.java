@@ -49,6 +49,50 @@ public final class HealthTest {
         require(line.contains("phase=idle") && line.contains("mode=2") && line.contains("codec=0"));
         SystemClock.now+=60000;
         require(SessionHealth.due()==null);
+        // Only an unfinished close earns a second, bounded look.
+        for (int residual=0; residual<6; residual++) {
+            SessionHealth.open(5);
+            SessionHealth.closed();
+            SystemClock.now += 5300;
+            SessionHealth idle = SessionHealth.due();
+            if (residual == 0) idle.tracks(a, a, null, null, null);
+            if (residual == 1) idle.touch(Thread.currentThread(), new Object());
+            if (residual == 2) idle.video(new Object(), null, null);
+            if (residual == 3) idle.channel(new Object());
+            if (residual == 4) idle.tracks(b, null, null, null, null);
+            if (residual == 5) idle.video(null, Thread.currentThread(), null);
+            line = idle.finish();
+            require(line.contains("idleMs=5300") && line.contains("check=1"));
+            SystemClock.now += 9699;
+            require(SessionHealth.due() == null);
+            SystemClock.now++;
+            SessionHealth review = SessionHealth.due();
+            require(review != null);
+            review.tracks(a, null, null, null, null);
+            line = review.finish();
+            require(line.contains("phase=idle") && line.contains("check=2") &&
+                    line.contains("idleMs=15000") && line.contains("playing=1"));
+            SystemClock.now += 60000;
+            require(SessionHealth.due() == null);
+        }
+        // A later session must never consume the earlier session's pending check.
+        SessionHealth.open(2);
+        SessionHealth.closed();
+        SystemClock.now += 5000;
+        after = SessionHealth.due();
+        after.tracks(a, b, null, null, null);
+        require(after.finish() != null);
+        SessionHealth.open(5);
+        require(SessionHealth.due().finish().contains("phase=live"));
+        SystemClock.now += 10000;
+        require(SessionHealth.due() == null);
+        SessionHealth.closed();
+        SystemClock.now += 5000;
+        after = SessionHealth.due();
+        after.touch(null, new Object());
+        require(after.finish() != null);
+        SystemClock.now += 12000;
+        require(SessionHealth.due()==null);
         for (int i=0; i<500; i++) {
             SessionHealth.open(i);
             require(SessionHealth.due().finish().contains("mode="+i+" "));

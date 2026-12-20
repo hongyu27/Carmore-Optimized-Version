@@ -10,6 +10,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
 import com.shilapi.xcertplay.network.CarHotspotSavedCredentials
+import com.shilapi.xcertplay.network.CarHotspotTethering
 import com.shilapi.xcertplay.orchestration.ManualHotspotSecurity
 import org.junit.Assert.*
 import org.junit.Test
@@ -97,6 +98,41 @@ class R34RadioMenuTest {
             assertNull(shadow.nextStartedActivityForResult)
             assertEquals(original, WirelessCarPlaySettings.read(app))
         } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun carLifeReservationKeepsSelectionWithoutSendingDriverToSystemWifiSettings() =
+        carLifeReservation(whileWaiting = false)
+
+    @Test fun reservationDuringLockWaitDoesNotLeaveTheSettingsRowDisabled() =
+        carLifeReservation(whileWaiting = true)
+
+    private fun carLifeReservation(whileWaiting: Boolean) {
+        original.save(app)
+        val wifi = app.getSystemService(WifiManager::class.java)!!
+        shadowOf(wifi).setWifiState(WifiManager.WIFI_STATE_DISABLED)
+        val controller = Robolectric.buildActivity(WirelessSettingsActivity::class.java).setup()
+        val activity = controller.get()
+        lateinit var token: String
+        try {
+            WirelessModeSwitch.serialized(app, { false }) {
+                if (!whileWaiting) token = requireNotNull(StartupRouter.beginAndroid(activity))
+                choose(activity, 1)
+                if (whileWaiting) token = requireNotNull(StartupRouter.beginAndroid(activity))
+                CarHotspotTethering.Result.READY
+            }
+            val rows = labels(activity.findViewById(android.R.id.content))
+            waitUntil { rows.any { "已取消本次网络切换" in it.text && !it.isClickable } }
+            assertFalse(wifi.isWifiEnabled)
+            assertEquals(original.copy(useWifiDirect = true), WirelessCarPlaySettings.read(app))
+            assertNull(shadowOf(activity).nextStartedActivityForResult)
+            StartupRouter.endPending(app, token)
+            choose(activity, 1)
+            waitUntil { rows.any { "Wi-Fi 已开启" in it.text } }
+            assertTrue(wifi.isWifiEnabled)
+        } finally {
+            StartupRouter.endPending(app, token)
             controller.pause().stop().destroy()
         }
     }

@@ -50,6 +50,19 @@ class AudioBufferProgressTest {
         assertFalse(buffer.shouldRebuffer(false, true, true, true, 0, 600))
     }
 
+    @Test fun intermittentZeroOrStaleHeadCannotEraseQueuedMusic() {
+        val buffer = AudioBufferProgress(4)
+        buffer.written(8000)
+        assertEquals(4000, buffer.queuedBytes(1000))
+        for (invalid in listOf(0, 999, -1, 2001)) {
+            assertFalse(buffer.shouldRebuffer(true, true, true, true, invalid, 600))
+            assertEquals(4000, buffer.queuedBytes(invalid))
+        }
+        buffer.written(400)
+        assertEquals(800, buffer.queuedBytes(1900))
+        assertTrue(buffer.shouldRebuffer(true, true, true, true, 1950, 600))
+    }
+
     @Test fun unsignedPlaybackHeadWrapKeepsQueuedAudio() {
         val buffer = AudioBufferProgress(2)
         repeat(8) { buffer.written(1_073_741_824) }

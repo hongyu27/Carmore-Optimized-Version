@@ -164,7 +164,12 @@ internal object HeadUnitCheck {
             // Only count existing bonds. Do not start discovery or export device identities.
             "蓝牙配对数量" to read {
                 when (btEnabled) {
-                    true -> adapter.getOrNull()?.bondedDevices?.size?.let { "$it 个" }
+                    true -> try {
+                        adapter.getOrNull()?.bondedDevices?.size?.let { "$it 个" }
+                    } catch (_: SecurityException) {
+                        // A restricted query cannot establish that there are no pairs.
+                        null
+                    }
                     false -> "蓝牙已关闭，未统计"
                     null -> null
                 }
@@ -239,7 +244,11 @@ internal object HeadUnitCheck {
         val audio = runCatching { app.getSystemService(AudioManager::class.java) }.getOrNull()
         val codecs = DecoderInventory.regularCodecs()
         return HeadUnitReport(System.currentTimeMillis(), listOf(
-            RecentAudioCheck.read(app), androidAudio(audio), audioSupport(app, audio, codecs),
+            RecentAudioCheck.read(app),
+            runCatching { CarPlayRateCheck.scan(app, codecs) }.getOrElse {
+                HeadUnitSection("CarPlay 60 帧检查", listOf("建议" to "无法读取，保留 30 帧。"))
+            },
+            androidAudio(audio), audioSupport(app, audio, codecs),
             wireless(app), usb(app), display(app), DecoderInventory.scan(codecs).section, system(app),
         ))
     }

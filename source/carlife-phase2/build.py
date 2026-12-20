@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the checked 123 APK from official 116 and the verified diagnostics engine."""
+"""Build 123, 123 T2 or V1.3 from the signed 116 shell and a pinned engine."""
 import argparse
 import collections
 import hashlib
@@ -18,10 +18,13 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'src/scripts'))
 from pack_apk import is_signing_entry
 import version118
+import version124
 
 BASE = 'e3891d07fd23d8a277e0129693e0a7ff19e24199cca0b6b291a4694f8584f9b6'
 MAIN = 'e8219a41744ccae3adf75f19f3cc54b5e917cdb574fffe59d55d3a83ea9e0897'
 ENGINE = 'ab816e1bd2667e16e40a2e5a852f86bcf9259663c14f2fdd08358ac445a840a9'
+DEV_ENGINE = '73dc763cbe825f0a0e28a3c5ca3fbeb8caed54abdd05b901beaeec69066c17c2'
+V13_ENGINE = 'e7914817d0de99e2b95a1e7e1652b53dd03990352ad2f65b347477adbb279dec'
 R18 = 'f2a67a4ef1298302c6a080773b66739b10291be2d949b7698c987af0a5f1a535'
 NS = 'com/carmore/carlife/'
 MODULES = ('audio', 'touch', 'render', 'route', 'usb_io', 'usb118', 'version118',
@@ -29,6 +32,28 @@ MODULES = ('audio', 'touch', 'render', 'route', 'usb_io', 'usb118', 'version118'
            'pause121', 'enum121', 'video121', 'gesture121',
            'route122', 'prompt122', 'bridge123', 'codec123', 'move123',
            'repair123', 'deadline123', 'watch123')
+# The 123 reproduction path must not silently include unreleased changes.
+DEVELOPMENT = ('wifi_phone', 'wireless', 'wifi_ui', 'screen_home', 'screen_connect', 'screen_settings', 'screen_projection',
+               'cleanup_t2', 'output_t2', 'decoder_t2', 'input_t2')
+DEV_HELPERS = {'WirelessExit', 'WirelessPrompt', 'HomeLayout', 'ConnectLayout', 'SettingsLayout',
+               'CarLifeProfiles', 'PictureLayout', 'PictureGesture', 'DecodedOutput', 'AudioRetirement',
+               'TouchTiming', 'MusicWrite'}
+V13_MODULES = ('version124', 'wireless_v13')
+V13_HELPERS = {'UsbCycle', 'UsbExit', 'WirelessExit', 'WirelessPrompt'}
+
+
+def engine_hash(development=False, v13=False):
+    return V13_ENGINE if v13 else DEV_ENGINE if development else ENGINE
+
+
+def verify_version(dex, v13=False):
+    # Also verify the installed bytes, so a caller passing a digest from a
+    # different build cannot accidentally bless a T2 primary DEX as V1.3.
+    metadata = version124 if v13 else version118
+    label = f'{metadata.VERSION_NAME} ({metadata.VERSION_CODE})'
+    for marker in (label.removeprefix('V'), f'CarMore {label} Android connection log\nAndroid ',
+                   f'engine started version={metadata.VERSION_CODE} sdk='):
+        check(dex.count(marker.encode('ascii') + b'\0') == 1, 'Wrong primary DEX version: ' + marker)
 
 
 def digest(data):
@@ -72,7 +97,34 @@ def descriptors(dex):
         yield dex[pos+1:dex.index(b'\0',pos+1)]
 
 
-def verify_apk(base, file, main_sha, signed=False):
+def manifest(original, development=False, v13=False):
+    data = version118.manifest(original)
+    if not (development or v13):
+        return data
+    # Both digests are pinned by version118. Reuse EngineHost's binary Android
+    # screenOrientation=landscape attribute, including its namespace and type.
+    # Insert in descending order so all offsets refer to the verified 123 XML.
+    result = bytearray(data)
+    landscape = data[24420:24440]
+    check(landscape == bytes.fromhex('a80000000e000000ffffffff0800001000000000'),
+          'Expected the existing EngineHost landscape lock')
+    # WirelessSettings, Diagnostics, Tutorial, Settings. Their last attribute is
+    # android:exported, ordered before screenOrientation in the resource map.
+    for pos in (24924, 24824, 24724, 24604):
+        kind, header, length = struct.unpack_from('<HHI', data, pos)
+        start, stride, count = struct.unpack_from('<HHH', data, pos + 24)
+        check((kind, header, start, stride) == (0x102, 16, 20, 20) and
+              header + start + stride * count == length, 'Unexpected settings activity')
+        struct.pack_into('<I', result, pos + 4, length + stride)
+        struct.pack_into('<H', result, pos + 28, count + 1)
+        result[pos + length:pos + length] = landscape
+    struct.pack_into('<I', result, 4, len(result))
+    check(digest(result) == '33b6e05bf926d677ad3ac6c14fcf97b7d03eb78a8bc3c4fa1061d8ed3c0e0916',
+          'Unexpected settings orientation manifest')
+    return version124.manifest(result) if v13 else bytes(result)
+
+
+def verify_apk(base, file, main_sha, signed=False, development=False, v13=False):
     check(digest(base.read_bytes())==BASE,'Use the official signed 116')
     if signed:
         verify_signer(file)
@@ -82,18 +134,20 @@ def verify_apk(base, file, main_sha, signed=False):
         check(paths(new)==names and len(names)==1273,'APK file list mismatch')
         changes={n for n in names if old.read(n)!=new.read(n)}
         check(changes=={'classes.dex','classes3.dex','AndroidManifest.xml'},'Unexpected changes '+repr(changes))
-        check(new.read('AndroidManifest.xml')==version118.manifest(old.read('AndroidManifest.xml')),
-              'Unexpected 123 manifest or permissions')
-        check(digest(new.read('classes3.dex'))==ENGINE,'Incorrect entry engine')
-        check(digest(new.read('classes.dex'))==main_sha,'Incorrect main DEX')
+        check(new.read('AndroidManifest.xml')==manifest(old.read('AndroidManifest.xml'), development, v13),
+              'Unexpected manifest or permissions')
+        check(digest(new.read('classes3.dex'))==engine_hash(development, v13),'Incorrect entry engine')
+        primary=new.read('classes.dex')
+        check(digest(primary)==main_sha,'Incorrect main DEX')
+        verify_version(primary, v13)
         orig=set(descriptors(old.read('classes.dex')))
-        main=set(descriptors(new.read('classes.dex')))
+        main=set(descriptors(primary))
         check(len(orig)==4528 and orig<main,'Original class missing or no helpers')
         check(all(d.startswith(b'L'+NS.encode()) for d in main-orig),'Extra class outside helper package')
         all_classes=collections.Counter(c for n in names if re.fullmatch(r'classes\d*\.dex',n)
                                         for c in descriptors(new.read(n)))
         check(max(all_classes.values())==1, 'Duplicate DEX classes')
-        print('Compared against 116: 1270 identical entries, version fields and two DEX files changed.')
+        print('Compared against 116: 1270 identical entries, manifest and two DEX files changed.')
         print('Original classes:',len(orig),'New helper classes:',len(main-orig))
         print('Main DEX SHA-256:',main_sha)
         print('APK SHA-256:',digest(file.read_bytes()))
@@ -122,13 +176,39 @@ def inventory(root):
     return {f.relative_to(root).as_posix():digest(f.read_bytes()) for f in root.rglob('*.smali')}
 
 
-def helpers(tmp, cp):
+def expected_targets(development=False, v13=False):
+    expected=set((HERE/'targets.txt').read_text().splitlines())
+    if development or v13:
+        expected.update((HERE/'targets-development.txt').read_text().splitlines())
+    if v13:
+        expected.update((HERE/'targets-v13.txt').read_text().splitlines())
+    return expected
+
+
+def helper_sources(development=False, v13=False):
+    development = development or v13
+    sources=sorted(f for f in (HERE/'java').rglob('*.java')
+                   if development or f.stem not in DEV_HELPERS)
+    if development:
+        check(DEV_HELPERS <= {f.stem for f in sources}, 'Development helpers incomplete')
+    else:
+        # Keep the official path byte-identical. New idle checks are development only.
+        sources = [HERE/'baseline123'/f.name if f.name in ('SessionHealth.java', 'TouchGuard.java') else f for f in sources]
+    if v13:
+        # Replace only reviewed helpers. Keep the T2 and released 123 sources intact.
+        overrides = sorted((HERE/'java-v13').glob('*.java'))
+        check({f.stem for f in overrides} == V13_HELPERS, 'Unexpected V1.3 helper list')
+        sources = [f for f in sources if f.stem not in V13_HELPERS] + overrides
+    return sources
+
+
+def helpers(tmp, cp, development=False, v13=False):
     classes=tmp/'classes'
     dex=tmp/'d8'
     classes.mkdir()
     dex.mkdir()
     sdk=Path(os.environ['ANDROID_HOME'])/'platforms/android-37.0/android.jar'
-    sources=sorted((HERE/'java').rglob('*.java'))
+    sources=helper_sources(development, v13)
     run('javac','--release','8','-encoding','UTF-8','-cp',sdk,'-d',classes,*sources)
     run('d8','--release','--min-api','23','--lib',sdk,'--output',dex,*sorted(classes.rglob('*.class')))
     check([f.name for f in dex.glob('*.dex')]==['classes.dex'], 'Unexpected helper dex files')
@@ -141,16 +221,25 @@ def helpers(tmp, cp):
 
 def build(args):
     base=args.base
+    development=args.development or args.v13
     check(digest(base.read_bytes())==BASE,'Original 116 fingerprint mismatch')
     verify_signer(base)
     check(not args.output.exists(),'Use a fresh output path')
     cp=tool_classpath(args.tools.resolve())
     with tempfile.TemporaryDirectory(dir=args.output.parent) as folder:
         tmp=Path(folder)
-        with ZipFile(base) as z, ZipFile(args.engine) as engine:
+        with ZipFile(base) as z:
+            checked_manifest=manifest(z.read('AndroidManifest.xml'), development, args.v13)
+            print('Checked manifest SHA-256:', digest(checked_manifest))
             main=z.read('classes.dex')
-            entry=engine.read('classes3.dex' if 'classes3.dex' in engine.namelist() else 'classes.dex')
-        check(digest(main)==MAIN and digest(entry)==ENGINE,'Wrong official 116 or 123 entry engine')
+            secondary=set(descriptors(z.read('classes2.dex')))
+        if args.engine.suffix=='.dex':
+            entry=args.engine.read_bytes()
+        else:
+            with ZipFile(args.engine) as engine:
+                entry=engine.read('classes3.dex' if 'classes3.dex' in engine.namelist() else 'classes.dex')
+        expected_engine=engine_hash(development, args.v13)
+        check(digest(main)==MAIN and digest(entry)==expected_engine,'Wrong official 116 or engine fingerprint')
         (tmp/'orig.dex').write_bytes(main)
         (tmp/'entry.dex').write_bytes(entry)
         root=tmp/'main'
@@ -158,7 +247,8 @@ def build(args):
         original=inventory(root)
         check(len(original)==4528,'Incomplete disassembly')
         changed=set()
-        for name in MODULES:
+        modules = MODULES + (DEVELOPMENT if development else ()) + (V13_MODULES if args.v13 else ())
+        for name in modules:
             before=inventory(root)
             patch=importlib.import_module(name)
             targets=set(patch.patch(root))
@@ -167,13 +257,15 @@ def build(args):
             check(targets==verify and targets and before.keys()==after.keys(),name+' target mismatch')
             print(name,sorted(targets),flush=True)
             changed.update(targets)
-        expected=set((HERE/'targets.txt').read_text().splitlines())
+        expected=expected_targets(development, args.v13)
         check(changed==expected, 'Review changed classes: '+repr(changed^expected))
-        generated,additions=helpers(tmp,cp)
+        generated,additions=helpers(tmp,cp,development,args.v13)
         check(not (original.keys() & additions.keys()),'Helper name collision')
         shutil.copytree(generated,root,dirs_exist_ok=True)
         out=tmp/'classes.dex'
         dex_tool(cp,'a',root,out)
+        dex_classes=list(descriptors(out.read_bytes()))+list(descriptors(entry))+list(secondary)
+        check(len(set(dex_classes))==len(dex_classes),'Duplicate DEX classes')
         # Verify again from actual output, not the staged source. Branch labels may
         # move in patched methods, so only unchanged classes must be byte-identical.
         dex_tool(cp,'d',out,tmp/'readback')
@@ -184,7 +276,7 @@ def build(args):
         check(all(actual[n]==h for n,h in additions.items()),'Changed helper after assembly')
         run(sys.executable,'-B',HERE/'tests/Release118Test.py',tmp/'readback')
         run(sys.executable,'-B',HERE/'tests/Usb119Test.py',tmp/'readback')
-        run(sys.executable,'-B',HERE/'tests/Phone119Test.py',tmp/'readback')
+        run(sys.executable,'-B',HERE/'tests/Phone119Test.py',tmp/'readback',*(['--v13'] if args.v13 else []))
         run(sys.executable,'-B',HERE/'tests/Link120Test.py',tmp/'readback')
         run(sys.executable,'-B',HERE/'tests/Wired120Test.py',tmp/'readback')
         for test in ('Pause121Test', 'Enum121Test', 'Video121Test', 'Gesture121Test',
@@ -193,6 +285,18 @@ def build(args):
                      'Repair123Test', 'Deadline123Test', 'Health123Test'):
             run(sys.executable,'-B',HERE/('tests/'+test+'.py'),tmp/'readback')
         print('Unchanged original classes after re-disassembly:',len(original)-len(diff))
+        if development:
+            for test in ('PhoneExitTest', 'WirelessReconnectTest', 'HomeLayoutTest',
+                         'ConnectLayoutTest', 'SettingsLayoutTest', 'ProjectionTest', 'CleanupT2Test',
+                         'WiredExitTest', 'DecoderT2Test'):
+                run(sys.executable,'-B',HERE/('tests/'+test+'.py'),tmp/'readback')
+        if args.v13:
+            run(sys.executable,'-B',HERE/'tests/WirelessV13Test.py',tmp/'readback')
+        if args.dex_only:
+            check(args.output.suffix == '.dex', 'Expected a .dex output path')
+            print('Checked primary DEX SHA-256:', digest(out.read_bytes()))
+            out.rename(args.output)
+            return
         raw=tmp/'raw.apk'
         with ZipFile(base) as z, ZipFile(raw,'w') as dest:
             for info in z.infolist():
@@ -201,20 +305,24 @@ def build(args):
                     continue
                 data=out.read_bytes() if name=='classes.dex' else entry if name=='classes3.dex' else z.read(name)
                 if name=='AndroidManifest.xml':
-                    data=version118.manifest(data)
+                    data=checked_manifest
                 dest.writestr(info,data)
         aligned=tmp/'aligned.apk'
         run('zipalign','-P','16','4',raw,aligned)
-        verify_apk(base,aligned,digest(out.read_bytes()))
+        verify_apk(base,aligned,digest(out.read_bytes()),development=development,v13=args.v13)
         aligned.rename(args.output)
 
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('base',type=Path,help='Official, R18 signed 116')
-    parser.add_argument('engine',type=Path,help='123 enginehost release or verified merged APK')
+    parser.add_argument('engine',type=Path,help='Pinned engine DEX, enginehost release or verified merged APK')
     parser.add_argument('tools',type=Path,help='Jars from tools.lock')
-    parser.add_argument('output',type=Path,help='New unsigned APK')
+    parser.add_argument('output',type=Path,help='New unsigned APK or checked primary DEX')
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument('--development',action='store_true',help='Reproduce the 123 T2 development build')
+    mode.add_argument('--v13',action='store_true',help='Build V1.3 (124) with the V1.3 engine')
+    parser.add_argument('--dex-only',action='store_true',help='Verify the primary DEX without creating an APK')
     args=parser.parse_args()
     if not __debug__:
         raise SystemExit('Run without Python -O so patch assertions are active')

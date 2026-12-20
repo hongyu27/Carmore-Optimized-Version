@@ -1,16 +1,18 @@
-# 下载 CarMore V1.2 R9（123）
+# 下载 CarMore V1.3（124）
 
-[最新发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.2-R9) · [图文教程](../INSTALL.md) · [问题与解决办法](../KNOWN_ISSUES.md) · [开发交接](../项目交接单.md)
+[发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.3) · [安装教程](../INSTALL.md) · [问题排查](../KNOWN_ISSUES.md) · [开发交接](../项目交接单.md)
 
 | 文件 | 用途 |
 | --- | --- |
-| [CarMore-V1.2-R9-Release.apk](V1.2-R9/CarMore-V1.2-R9-Release.apk) | 车主只需下载这一项。请使用安卓 7.0 及以上车机，停车后安装和测试。 |
-| [CarMore-engine-source-V1.2-R9.zip](V1.2-R9/CarMore-engine-source-V1.2-R9.zip) | 完整的 V1.2 R9 引擎工程、合包脚本及测试，不含原车机外壳与 CarLife 的完整源码。 |
-| [SHA256SUMS.txt](V1.2-R9/SHA256SUMS.txt) | 在本目录下进入 V1.2-R9 子目录运行 `sha256sum -c SHA256SUMS.txt`，或在 Windows 用 `Get-FileHash` 比对对应文件。 |
+| [CarMore-V1.3-Release.apk](V1.3/CarMore-V1.3-Release.apk) | 装到车机的唯一安装文件 |
+| [CarMore-engine-source-V1.3.zip](V1.3/CarMore-engine-source-V1.3.zip) | 修改后的引擎源码、合包脚本、测试和开发说明 |
+| [优化清单](V1.3/CarMore-124-Optimizations.md) | 已开发、进行中、未开发和长期要求 |
+| [分项测试](V1.3/CarMore-124-Test.md) · [手机填写](V1.3/CarMore-124-Reply.txt) | 每项底部可填写结果 |
+| [SHA256SUMS.txt](V1.3/SHA256SUMS.txt) | 进入 V1.3 目录，运行 `sha256sum -c SHA256SUMS.txt` |
 
-GitHub 发布页附带的 APK 和引擎源码包与本目录中 V1.2-R9 版本的文件一致。GitHub 自动生成的 Source code 附件是仓库快照。只取引擎时选上面的 engine-source 包，需要合包时保留 103 的安装包和参考源码。查看每一版的改动可直接读[代码补丁](../src/README.md)。
+## 123 历史版本
 
-[从源码复现 123 并与正式包对照](../docs/V1.2-R9/BUILD.md) · [本版更新说明](../docs/V1.2-R9/RELEASE.md)
+[发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.2-R9) · [安装包](V1.2-R9/CarMore-V1.2-R9-Release.apk) · [源码](V1.2-R9/CarMore-engine-source-V1.2-R9.zip) · [校验表](V1.2-R9/SHA256SUMS.txt) · [123 构建说明](../docs/V1.2-R9/BUILD.md)
 
 ## 116 历史版本与构建底包
 

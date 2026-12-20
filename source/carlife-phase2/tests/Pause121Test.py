@@ -29,7 +29,12 @@ class Pause121(unittest.TestCase):
         self.ordered(method(rec,' cmEnd('),'->stop(I)', 'UsbExit;->pause(', '->cancel()')
         self.ordered(method(rec,' cmChoose('),'UsbExit;->choose(')
         self.ordered(method('ac1',' J(IZ)V'),'->cmRestoreAllowed()', '->held()Z','Lv00;->k(')
-        self.assertEqual(4,method('ac1',' onClick(').count('->cmChoose()'))
+        click=method('ac1',' onClick(')
+        if '->cmChooseTransport(I)' in click:
+            self.assertEqual(2,click.count('->cmChooseTransport(I)'))
+            self.assertEqual(2,click.count('->cmChoose()'))
+        else:
+            self.assertEqual(4,click.count('->cmChoose()'))
         for sig in (' J(IZ)V',' N()V',' P('):
             ui=method('ac1',sig)
             self.assertNotIn('->cmChoose()',ui)

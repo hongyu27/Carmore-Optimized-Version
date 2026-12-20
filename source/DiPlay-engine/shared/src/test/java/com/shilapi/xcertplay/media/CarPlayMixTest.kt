@@ -237,6 +237,36 @@ class CarPlayMixTest {
         assertNull(sink.onCarPlayAudioActivity)
     }
 
+    @Test fun lateMusicPacketsCannotReplaceANewTrackOrReopenAStoppedOne() {
+        val sink = AndroidMediaSink()
+        val renderers = AndroidMediaSink::class.java.getDeclaredField("audioRenderers")
+            .apply { isAccessible = true }.get(sink) as Map<*, *>
+        fun queued(renderer: Any) = (renderer.javaClass.getDeclaredField("queue")
+            .apply { isAccessible = true }.get(renderer) as Collection<*>).size
+        try {
+            for (type in listOf(100, 102, 103)) {
+                val id = AudioStreamId(type, "media")
+                val old = AudioFormat(AudioCodecKind.AAC_LC, 44_100, 2, type)
+                val next = AudioFormat(AudioCodecKind.AAC_LC, 48_000, 2, type)
+                val first = sink.startWithoutWorker(old)
+                sink.onAudioRtp(id, old, ByteArray(20), 0)
+                assertEquals(1, queued(first))
+                sink.onAudioStopped(id)
+                sink.onAudioRtp(id, old, ByteArray(20), 1024)
+                assertFalse("late packet reopened type $type", renderers.containsKey(id))
+                val current = sink.startWithoutWorker(next)
+                sink.onAudioRtp(id, old, ByteArray(20), 2048)
+                assertSame(current, renderers[id])
+                assertEquals(0, queued(current))
+                sink.onAudioRtp(id, next, ByteArray(20), 0)
+                assertEquals(1, queued(current))
+                sink.onAudioStopped(id)
+            }
+        } finally {
+            sink.close()
+        }
+    }
+
     @Test fun promptSilenceExpiresWhileVoicePacketsKeepACallAlive() {
         var prompts = 0
         var calls = 0

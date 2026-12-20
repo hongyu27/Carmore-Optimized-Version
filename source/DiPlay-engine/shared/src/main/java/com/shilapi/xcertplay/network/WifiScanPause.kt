@@ -31,6 +31,7 @@ internal class WifiScanPause(
     context: Context,
     private val log: (String) -> Unit,
     private val control: WifiScanPauseControl = ProcessWifiScanPause,
+    private val onResult: ((Boolean, String) -> Unit)? = null,
 ) {
     private val app = context.applicationContext
     private val owner = Any()
@@ -40,7 +41,16 @@ internal class WifiScanPause(
     @Synchronized
     fun pause() {
         if (closed) return
-        control.acquire(app, owner, { !closed }, log)
+        control.acquire(app, owner, { !closed }) { outcome ->
+            log("Wi-Fi connectivity scans paused=${outcome.paused} reason=${outcome.reason} api=${Build.VERSION.SDK_INT}")
+            // Expose only known status codes to structured logs, never raw shell or transport output.
+            val report = onResult ?: return@acquire
+            if (!closed) {
+                val reason = WifiScanSwitchResult.entries.firstOrNull { it.reason == outcome.reason }?.reason
+                    ?: if (outcome.reason == "journal-failed") "journal-failed" else "unknown"
+                runCatching { report(outcome.paused, reason) }
+            }
+        }
     }
 
     /** Ends this lease; shared recovery remains alive after this controller has closed. */
@@ -90,7 +100,7 @@ internal class WifiScanPause(
 }
 
 internal interface WifiScanPauseControl {
-    fun acquire(app: Context, owner: Any, current: () -> Boolean, log: (String) -> Unit)
+    fun acquire(app: Context, owner: Any, current: () -> Boolean, report: (WifiScanPauseSession.Outcome) -> Unit)
     fun release(app: Context, owner: Any, log: (String) -> Unit)
 }
 
@@ -105,10 +115,9 @@ private object ProcessWifiScanPause : WifiScanPauseControl {
     private var session: WifiScanPauseSession? = null
     private var retry: ScheduledFuture<*>? = null
 
-    override fun acquire(app: Context, owner: Any, current: () -> Boolean, log: (String) -> Unit) {
+    override fun acquire(app: Context, owner: Any, current: () -> Boolean, report: (WifiScanPauseSession.Outcome) -> Unit) {
         enqueue(app) { state ->
-            val outcome = state.acquire(owner, current)
-            log("Wi-Fi connectivity scans paused=${outcome.paused} reason=${outcome.reason} api=${Build.VERSION.SDK_INT}")
+            report(state.acquire(owner, current))
         }
     }
 

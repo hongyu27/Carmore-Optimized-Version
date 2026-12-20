@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 300" width="1120" height="300" role="img" aria-label="CarMore V1.3 · 安卓车机互联">
+ <defs>
+  <linearGradient id="bg" x1="0" y1="1" x2="1" y2="0"><stop stop-color="#08172a"/><stop offset="1" stop-color="#133b53"/></linearGradient>
+  <linearGradient id="side" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#007f88"/><stop offset="1" stop-color="#146697"/></linearGradient>
+  <clipPath id="screen"><rect x="588" y="46" width="478" height="208" rx="21"/></clipPath>
+ </defs>
+ <rect width="1120" height="300" rx="25" fill="url(#bg)"/>
+ <g font-family="Inter,Segoe UI,Arial,sans-serif">
+  <text x="56" y="69" fill="#68ebd6" font-size="19" letter-spacing="4" font-weight="600">CARPLAY   /   CARLIFE</text>
+  <text x="51" y="162" fill="#f7fbff" font-size="90" font-weight="700" letter-spacing="-4">CarMore</text>
+  <rect x="433" y="111" width="88" height="43" rx="14" fill="#63e7ce"/>
+  <text x="477" y="141" fill="#103447" text-anchor="middle" font-size="24" font-weight="700">V1.3</text>
+  <text x="57" y="229" fill="#d2e7f3" font-size="27" font-family="Noto Sans CJK SC,Microsoft YaHei,sans-serif" letter-spacing="2">安卓车机上的导航与音乐</text>
+ </g>
+ <rect x="576" y="34" width="502" height="232" rx="31" fill="#071728" stroke="#34556b" stroke-width="2"/>
+ <g clip-path="url(#screen)">
+  <rect x="588" y="46" width="478" height="208" fill="#15344b"/>
+  <path d="M600 27 755 289M640 16 807 289M753 18 645 291M847 30 702 281M558 144 920 77M580 200 906 144M567 86 868 40M580 268 878 217" stroke="#264e65" stroke-width="12" fill="none"/>
+  <path d="M599 272 675 187Q678 182 686 182L747 182Q762 182 762 166V129Q762 117 774 117H834" fill="none" stroke="#45e1ba" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="834" cy="117" r="12" fill="#ffbc62" stroke="#102c40" stroke-width="5"/>
+  <circle cx="736" cy="182" r="24" fill="#0c3046" stroke="#e8ffff" stroke-width="2"/>
+  <path d="M724 171 752 182 724 193 730 182Z" fill="#e8ffff"/>
+  <rect x="879" y="46" width="187" height="208" fill="url(#side)"/>
+  <g stroke="#adfcee" stroke-width="7" stroke-linecap="round">
+   <path d="M911 108v16m15-30v44m15-57v70m15-48v26m15-38v50m15-76v102m15-80v58m15-42v26m15-17v8"/>
+  </g>
+  <g fill="#e0fffd"><path d="M962 189v30l25-15zM939 195v18l-15-9zM1006 195v18l15-9z"/><path d="M922 195v18m101-18v18" stroke="#e0fffd" stroke-width="4"/></g>
+ </g>
+</svg>

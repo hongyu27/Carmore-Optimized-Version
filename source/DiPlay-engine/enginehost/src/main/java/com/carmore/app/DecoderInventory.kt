@@ -50,15 +50,15 @@ internal class DecoderInventory private constructor(
                 codecs?.map { info ->
                     runCatching {
                         val encoder = info.isEncoder
-                        val alias = api >= 29 && info.isAlias
+                        val alias = Build.VERSION.SDK_INT >= 29 && info.isAlias
                         val decoder = !encoder && !alias
                         Codec(
                             name = info.name,
                             types = if (decoder) runCatching { info.supportedTypes.toList() }.getOrNull() else null,
                             encoder = encoder,
                             alias = alias,
-                            hardware = if (api >= 29 && decoder) runCatching { info.isHardwareAccelerated }.getOrNull() else null,
-                            software = if (api >= 29 && decoder) runCatching { info.isSoftwareOnly }.getOrNull() else null,
+                            hardware = if (Build.VERSION.SDK_INT >= 29 && decoder) runCatching { info.isHardwareAccelerated }.getOrNull() else null,
+                            software = if (Build.VERSION.SDK_INT >= 29 && decoder) runCatching { info.isSoftwareOnly }.getOrNull() else null,
                         )
                     }.getOrNull()
                 }

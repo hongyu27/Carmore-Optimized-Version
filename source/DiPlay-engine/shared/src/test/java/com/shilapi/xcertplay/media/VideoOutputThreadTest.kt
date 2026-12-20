@@ -78,6 +78,41 @@ class VideoOutputThreadTest {
         assertFalse(reports.toString(), reports.any { it.startsWith("decoder failed") })
     }
 
+    @Test fun overflowKeepsTheFirstFreshKeyframeEvenIfTheMapStopsMoving() {
+        val reports = CopyOnWriteArrayList<String>()
+        val configured = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val rendered = CountDownLatch(1)
+        val sink = AndroidMediaSink(surface = null)
+        val surface = Surface(SurfaceTexture(0))
+        try {
+            sink.setVideoDiagnosticHandler(MAIN) { message ->
+                reports += message
+                if (message.startsWith("decoder=")) {
+                    configured.countDown()
+                    resume.await(10, TimeUnit.SECONDS)
+                }
+                if (message == "first frame rendered") rendered.countDown()
+            }
+            sink.setSurface(MAIN, surface)
+            sink.onVideoConfig(MAIN, avcC)
+            assertTrue(reports.toString(), configured.await(5, TimeUnit.SECONDS))
+            // The 61st predicted frame causes an overflow. It still needs a keyframe.
+            val predicted = byteArrayOf(0, 0, 0, 1, 0x41, 1)
+            repeat(61) { sink.onVideoFrame(MAIN, predicted) }
+            sink.onVideoFrame(MAIN, idr)
+            resume.countDown()
+            val shown = rendered.await(5, TimeUnit.SECONDS)
+            assertTrue(reports.toString(), reports.any { it.startsWith("recovery: video queue overflow") })
+            assertTrue(reports.toString(), shown)
+        } finally {
+            resume.countDown()
+            sink.close()
+            assertTrue(sink.awaitVideoReleased(5_000))
+            surface.release()
+        }
+    }
+
     @Test fun withoutLowLatencyDecodingTheWorkerDrainsItsOwnOutput() {
         val sink = AndroidMediaSink(surface = null)
         try {

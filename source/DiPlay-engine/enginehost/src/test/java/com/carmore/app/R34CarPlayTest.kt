@@ -12,7 +12,9 @@ class R34CarPlayTest {
         var wireless = false
         var disabling = false
         var accept = true
+        var reserved = false
         var requests = mutableListOf<String>()
+        override fun carLifeBusy() = reserved
         override fun wifi() = wireless
         override fun hotspot() = ap
         override fun hotspotReleased() = !ap && !disabling
@@ -139,6 +141,29 @@ class R34CarPlayTest {
         }
         assertEquals(Result.CANCELLED, result)
         assertFalse("stop still in flight", radio.ap)
+        assertEquals(listOf("stop"), radio.requests)
+    }
+
+    @Test fun carLifeSelectionDuringSettlingPreventsEitherDirectionOfRadioChange() {
+        for (direct in listOf(true, false)) {
+            val radio = Radio().apply { disabling = true }
+            val result = WirelessModeSwitch.switch(radio, direct, { false }) {
+                radio.disabling = false
+                radio.ap = direct
+                radio.reserved = true
+            }
+            assertEquals(Result.CANCELLED, result)
+            assertTrue(radio.requests.isEmpty())
+        }
+    }
+
+    @Test fun carLifeClaimAfterAcceptedHotspotStopBlocksTheNextWifiRequest() {
+        val radio = Radio().apply { ap = true; accept = false }
+        val result = WirelessModeSwitch.switch(radio, true, { false }) {
+            radio.ap = false
+            radio.reserved = true
+        }
+        assertEquals(Result.CANCELLED, result)
         assertEquals(listOf("stop"), radio.requests)
     }
 

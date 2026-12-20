@@ -111,10 +111,13 @@ class EngineKeepAliveService : Service() {
         super.onDestroy()
     }
 
-    override fun onBind(intent: Intent?): IBinder? =
-        if (intent?.action == AppleHandoff.ACTION)
-            AppleHandoff.endpoint(applicationContext) { EngineHostActivity.releaseHeldForAndroid(it) }
-        else null
+    override fun onBind(intent: Intent?): IBinder? = when (intent?.action) {
+        AppleHandoff.ACTION -> AppleHandoff.endpoint(applicationContext) { EngineHostActivity.releaseHeldForAndroid(it) }
+        CarPlayReturn.ACTION -> CarPlayReturn.endpoint(applicationContext) {
+            EngineHostActivity.returnableSession(applicationContext, it)
+        }
+        else -> null
+    }
 
     private fun startForegroundCompat() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

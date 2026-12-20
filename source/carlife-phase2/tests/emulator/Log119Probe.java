@@ -44,9 +44,10 @@ public final class Log119Probe {
         snapshot.setAccessible(true);
         snapshot.invoke(null,ctx,out);
         String result=out.toString("UTF-8");
-        check(result.startsWith("CarMore V1.2 R9 (123) Android connection log"), "123 header");
+        boolean v13=result.startsWith("CarMore V1.3 (124) Android connection log");
+        check(v13 || result.startsWith("CarMore V1.2 R9 (123) Android connection log"), "supported header");
         check(result.contains("elapsedRealtimeMs"), "monotonic clock label");
-        check(result.contains("engine started version=123 sdk=24"), "run version");
+        check(result.contains("engine started version="+(v13 ? 124 : 123)+" sdk=24"), "run version");
         check(result.contains("local channels ready mode=2"), "local readiness");
         check(result.contains("health123 session=1 phase=live mode=2") && result.contains("touchPeak=0"),
                 "live sample with touch counts");

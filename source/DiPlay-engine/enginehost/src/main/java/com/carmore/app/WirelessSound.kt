@@ -12,6 +12,8 @@ internal enum class WirelessSound(val title: String) {
     BLUETOOTH("车机蓝牙（试用）"),
 }
 
+internal enum class WirelessMusicPath { DIRECT, HOTSPOT }
+
 /** Null is wired, which has no wireless audio overrides. The saved isolation preference is preserved. */
 internal data class AudioPlan(
     val choice: WirelessSound?,
@@ -22,6 +24,11 @@ internal data class AudioPlan(
     val preferCarPlay = choice == WirelessSound.ENHANCED && !useCarBluetooth
     val focus = choice != null && choice != WirelessSound.BLUETOOTH
     val holdFocus = choice == WirelessSound.STANDARD
+    fun musicPath(direct: Boolean): WirelessMusicPath? = when {
+        choice == null || choice == WirelessSound.BLUETOOTH || useCarBluetooth -> null
+        direct -> WirelessMusicPath.DIRECT
+        else -> WirelessMusicPath.HOTSPOT
+    }
     // Run on the startup worker. A PCM-only microphone offer has suppressed ALL wireless
     // audio on some iPhones. The bundled encoder can fill this gap even on Android 8.
     fun prepareVoice(available: () -> Boolean = { com.shilapi.xcertplay.media.OpusEncoderSupport.isAvailable() }): AudioPlan =

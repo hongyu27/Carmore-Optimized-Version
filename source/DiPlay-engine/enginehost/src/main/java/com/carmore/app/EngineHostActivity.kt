@@ -10,6 +10,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
@@ -18,8 +19,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.text.TextUtils
-import android.view.Gravity
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
@@ -27,7 +26,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.TextView
 import com.shilapi.xcertplay.EngineBootstrap
 import com.shilapi.xcertplay.EnginePersistence
 import com.shilapi.xcertplay.airplay.ConnectionStep
@@ -41,7 +39,6 @@ import com.shilapi.xcertplay.airplay.AirPlaySessionListener
 import com.shilapi.xcertplay.airplay.AirPlayTcpAccepted
 import com.shilapi.xcertplay.airplay.CarPlayMediaEngine
 import com.shilapi.xcertplay.media.AndroidMediaSink
-import com.shilapi.xcertplay.media.CarPlayTouchMapper
 import com.shilapi.xcertplay.network.CarHotspotSavedCredentials
 import com.shilapi.xcertplay.network.CarHotspotTethering
 import com.shilapi.xcertplay.network.WirelessStartupFailure
@@ -58,6 +55,7 @@ import com.shilapi.xcertplay.orchestration.CarPlayTransport
 import com.shilapi.xcertplay.orchestration.MfiTarget
 import com.shilapi.xcertplay.transport.BluetoothRadioCheck
 import com.shilapi.xcertplay.transport.Iap2IdentificationConfig
+import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicInteger
@@ -78,11 +76,24 @@ class EngineHostActivity : Activity() {
     private lateinit var fullscreen: ProjectionFullscreen
     private lateinit var textureView: TextureView
     private lateinit var touchLayer: View
-    private lateinit var statusView: TextView
-    private lateinit var logView: TextView
+    private lateinit var statusView: ProjectionStatus
+    private val logView get() = statusView.log
 
     private var videoSurface: Surface? = null
+    private val viewport = ProjectionViewport()
+    private val pictureTransform = Matrix()
     private var sink: AndroidMediaSink? = null
+        set(value) {
+            field?.onMainPictureChanged = null
+            field = value
+            if (value == null) return
+            value.onMainPictureChanged = {
+                mainHandler.post {
+                    if (sink === value && !destroyRequested && !backgroundHold) fitPicture()
+                }
+            }
+            fitPicture()
+        }
     private var controller: CarPlayController? = null
 
     private var state = State.IDLE
@@ -190,12 +201,24 @@ class EngineHostActivity : Activity() {
             finish()
             return
         }
-        StartupRouter.clearReturn(this)
+        val restoreOnly = intent.action == CarPlayReturn.ACTION
+        val expected = if (restoreOnly) {
+            CarPlayReturn.accept(this, intent, creating = true) { returnableSession(this, it) }
+        } else null
+        if (restoreOnly && expected == null) {
+            // The engine or the session died after the home received its reply.
+            // Do not clear a newer marker or fall back to a fresh connection.
+            destroyRequested = true
+            finish()
+            return
+        }
+        if (!restoreOnly) StartupRouter.clearReturn(this)
         CarPlayDiagnostics.event(this, "activity created")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         textureView = TextureView(this).apply {
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitPicture() }
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
                     attachTexture(texture)
@@ -225,61 +248,28 @@ class EngineHostActivity : Activity() {
             touchLayer,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
         )
-        statusView = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            setBackgroundColor(0x80000000.toInt())
-            setPadding(18, 12, 18, 12)
-            text = "CarPlay 正在初始化…"
-        }
-        root.addView(
-            statusView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.START,
-            ),
-        )
-        logView = TextView(this).apply {
-            setTextColor(0xB3FFFF00.toInt())
-            textSize = 8f
-            setBackgroundColor(0x66000000)
-            setPadding(10, 6, 10, 6)
-            gravity = Gravity.BOTTOM or Gravity.START
-            typeface = android.graphics.Typeface.MONOSPACE
-            maxLines = 3
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        root.addView(
-            logView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.START,
-            ),
-        )
-        setContentView(root)
-
-        fullscreen = ProjectionFullscreen(window)
-        fullscreen.install()
-
-        statusView.setOnClickListener {
-            if (activeTransport == CarPlayTransport.WIRED && state == State.STARTING &&
-                airplayWaitStart > 0 && SystemClock.elapsedRealtime() - airplayWaitStart >= WiredRecovery.MANUAL_RETRY_MS) {
+        statusView = ProjectionStatus(this)
+        statusView.setRetryAction {
+            if (canRetryWired()) {
                 recoverWired("manual_retry")
             } else if (state == State.FAILED) {
                 retryAttempts = 0
                 beginConnection()
             }
         }
-        statusView.setOnLongClickListener {
-            logView.visibility = TextView.VISIBLE
+        statusView.message.setOnLongClickListener {
+            showDiagnosticLog()
             true
         }
+        root.addView(statusView)
+        setContentView(root)
+
+        fullscreen = ProjectionFullscreen(window)
+        fullscreen.install()
 
         appContextRef = applicationContext
         diagnosticsEnabled = getSharedPreferences("carmore_settings", MODE_PRIVATE).getBoolean("diagnostic_log", false)
-        logView.visibility = if (diagnosticsEnabled) TextView.VISIBLE else TextView.GONE
+        logView.visibility = if (diagnosticsEnabled) View.VISIBLE else View.GONE
         registerUsbReceiver()
         val radioEvents = IntentFilter().apply {
             addAction(android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED)
@@ -294,7 +284,13 @@ class EngineHostActivity : Activity() {
             else registerReceiver(radioReceiver, radioEvents)
         }.isSuccess
         WirelessCarPlaySettings.register(this, wirelessSettingsReceiver)
-        if (!adoptHeldSession()) {
+        if (adoptHeldSession(expected)) {
+            if (restoreOnly) StartupRouter.clearReturn(this)
+        } else if (restoreOnly) {
+            backgroundHold = heldController != null
+            destroyRequested = true
+            finish()
+        } else {
             prewarm()
             beginConnection()
         }
@@ -405,14 +401,32 @@ class EngineHostActivity : Activity() {
     }
 
     override fun onPause() {
+        releaseTouch()
+        staleReturn = false
         resumedForMusic = false
         controller?.musicProjectionVisible = false
         stopListeningForMusic()
+        if (canReturnToProjection()) pausedHost = WeakReference(this)
         super.onPause()
     }
 
+    private fun canReturnToProjection() = !resumedForMusic && !isFinishing && !isDestroyed &&
+        !manualDisconnect && !backgroundHold && !destroyRequested && state == State.CONNECTED
+
+    private var staleReturn = false
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.action == CarPlayReturn.ACTION) {
+            // Only unpause the existing host. Never route this through the normal
+            // launcher logic, which can retry a failed or disconnected session.
+            staleReturn = CarPlayReturn.accept(this, intent, creating = false) {
+                if (pausedHost.get() === this) returnableSession(this, it) else null
+            } == null
+            CarPlayDiagnostics.event(this, "home restore existing accepted=${!staleReturn}")
+            return
+        }
+        staleReturn = false
         if (manualDisconnect || backgroundHold || destroyRequested || AppleHandoff.blockUsbEntry(this, intent)) return
         applyWirelessSetting()
         if (activeTransport == CarPlayTransport.WIRELESS && hasAppleUsbDevice()) {
@@ -433,10 +447,12 @@ class EngineHostActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (pausedHost.get() === this) pausedHost.clear()
         resumedForMusic = true
         if (manualDisconnect || backgroundHold || isFinishing) return
         controller?.musicProjectionVisible = true
         fullscreen.restore()
+        if (staleReturn) return
         applyWirelessSetting()
         listenForMusic()
         if (hasAppleUsbDevice() && (activeTransport == CarPlayTransport.WIRELESS || usbWait != null))
@@ -445,10 +461,11 @@ class EngineHostActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) releaseTouch()
         if (hasFocus) listenForMusic() else stopListeningForMusic()
         if (hasFocus && ::fullscreen.isInitialized && !isFinishing && !destroyRequested) {
             fullscreen.restore()
-            retryWhenRadioReady()
+            if (!staleReturn) retryWhenRadioReady()
         }
     }
 
@@ -489,6 +506,7 @@ class EngineHostActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (pausedHost.get() === this) pausedHost.clear()
         if (!::fullscreen.isInitialized) {
             // A rejected USB entry never installed receivers and owns no controller or service.
             startupExecutor.shutdownNow()
@@ -702,15 +720,20 @@ class EngineHostActivity : Activity() {
             val canStart = released && setup.issue == null
             val quality = CarPlayQuality.read(applicationContext)
             val scale = CarPlayDisplayScale.read(applicationContext)
-            val supports = if (canStart) quality.avcSupport() else null
+            val fps = CarPlayFrameRate.read(applicationContext)
+            val light = if (quality == CarPlayQuality.AUTO && fps == CarPlayFrameRate.HIGH)
+                CarPlayFrameRate.lightMode(applicationContext, lowRam) else lowRam
+            val supports = if (canStart) quality.avcSupport(fps) else null
             val prepared = if (!canStart || Thread.currentThread().isInterrupted) null else runCatching {
                 val identity = loadEngineIdentity()
                 EnginePersistence.applyPendingPairingReset(applicationContext)
                 val audio = settings.audioPlan(transport == CarPlayTransport.WIRELESS).prepareVoice()
                 Triple(identity, EnginePersistence.loadPairings(applicationContext), audio)
             }
-            mainHandler.post {
-                if (!isCurrent(id)) return@post
+            // Recheck settings, transport and USB presence after the last layout sample.
+            CarPlayStartSize.post(mainHandler, textureView, prepared?.isSuccess == true,
+                active = { isCurrent(id) && state == State.STARTING && !isFinishing && !isDestroyed }
+            ) { width, height, layoutMs ->
                 startupWork = null
                 if (transport == CarPlayTransport.WIRELESS && WirelessCarPlaySettings.read(this) != settings) {
                     if (!WirelessCarPlaySettings.read(this).enabled) applyWirelessSetting()
@@ -756,14 +779,12 @@ class EngineHostActivity : Activity() {
                     fail("CarPlay 身份或配对记录初始化失败：${it.javaClass.simpleName}")
                     return@post
                 } ?: return@post
-                // The projection surface may only have completed layout during wireless setup.
-                val metrics = resources.displayMetrics
-                val width = textureView.width.takeIf { it > 0 } ?: metrics.widthPixels
-                val height = textureView.height.takeIf { it > 0 } ?: metrics.heightPixels
-                val display = quality.display(width, height, lowRam, scale, supports ?: return@post)
+                val plan = quality.plan(width, height, light, scale, fps, supports ?: return@post)
+                val display = plan.display
                 CarPlayDiagnostics.event(this, "display pixels=${display.widthPixels}x${display.heightPixels} scale=$scale " +
                     "physical_mm=${display.widthPhysicalMm}x${display.heightPhysicalMm} quality=$quality " +
-                    "panel=${width}x$height low_ram=$lowRam fps=${display.fps}")
+                    "panel=${width}x$height low_ram=$lowRam light=$light fps=${display.fps} " +
+                    "layout_ms=$layoutMs reason=${plan.reason}")
                 createController(id, transport, settings, setup.credentials, identity, pairings, display, refresh, audio)
             }
         }
@@ -789,8 +810,18 @@ class EngineHostActivity : Activity() {
         val target = MfiTarget.LOCAL
         val deviceId = EngineBootstrap.deviceId(identity)
         val app = applicationContext
-        val playback = PlaybackDiagnostics { CarPlayDiagnostics.event(app, it) }
+        val musicPath = audio.musicPath(settings.useWifiDirect)
         val wireless = transport == CarPlayTransport.WIRELESS
+        val link = when {
+            !wireless -> "usb"
+            settings.useWifiDirect -> "direct"
+            else -> "hotspot"
+        }
+        // Retain the negotiated mode in a bounded log tail, even after hours of playback.
+        val videoContext = " target=${mainDisplay.fps} link=$link"
+        val playback = PlaybackDiagnostics({ event ->
+            CarPlayDiagnostics.event(app, if (event.startsWith("video health ")) event + videoContext else event)
+        }, musicPath)
         connectedSettings = settings.takeIf { wireless }
         holdAudioFocus = audio.holdFocus
         val trigger = if (audio.useCarBluetooth) CarMusicTrigger() else null
@@ -850,6 +881,7 @@ class EngineHostActivity : Activity() {
             context = this,
             mainVideoFrameRate = mainDisplay.fps,
             audioFocusEnabled = audio.focus,
+            directMusicRecovery = musicPath == WirelessMusicPath.DIRECT,
             onAudioDiagnostic = { message ->
                 playback.audio(message)
                 if (wireless) playback.microphone(message)
@@ -862,14 +894,8 @@ class EngineHostActivity : Activity() {
                 if (playing) CarPlayDiagnostics.sampleStreamVolume(app)
             },
         ).also { sink = it }
-        mediaSink.setVideoDiagnosticHandler(SCREEN_TYPE_MAIN) { message ->
-            playback.video(message)
-            runOnUiThread { if (isCurrent(id)) appendLog("video: $message") }
-        }
-        mediaSink.setVideoRecoveryHandler(SCREEN_TYPE_MAIN) {
-            CarPlayDiagnostics.event(app, "video recovery")
-            runOnUiThread { if (isCurrent(id)) appendLog("video: recovery requested") }
-        }
+        // The media engine installs its own protocol callbacks when the screen opens.
+        mediaSink.onMainVideoDiagnostic = playback::video
         val mediaEngine = CarPlayMediaEngine(sink = mediaSink, microphoneEnabled = true)
 
         val listener = createListener(id)
@@ -919,6 +945,11 @@ class EngineHostActivity : Activity() {
         if (!audio.useCarBluetooth && audio.choice != WirelessSound.BLUETOOTH) {
             bindProjectionAudio(carPlay, mediaSink, NavigationDucking.read(app)) { event ->
                 CarPlayDiagnostics.event(app, "audio mix=$event")
+            }
+        }
+        if (wireless && settings.useWifiDirect) {
+            carPlay.directScanPauseListener = { paused, reason ->
+                CarPlayDiagnostics.event(app, "direct_scan paused=$paused reason=$reason")
             }
         }
         if (wireless) observeMusic(playback, id)
@@ -1176,9 +1207,9 @@ class EngineHostActivity : Activity() {
         appendLog("failed: $code")
         CarPlayDiagnostics.event(applicationContext, "connection stopped state=failed reason=$code")
         runOnUiThread {
-            statusView.visibility = TextView.VISIBLE
+            statusView.visibility = View.VISIBLE
             logView.visibility = View.GONE
-            setStatus("连接失败：$message\n点击此处重试")
+            setStatus(message)
             stopKeepAliveService()
         }
     }
@@ -1201,6 +1232,7 @@ class EngineHostActivity : Activity() {
     }
 
     private fun closeSessionOnly() {
+        releaseTouch()
         stopListeningForMusic()
         musicTrigger = null
         musicDiagnostics?.onRepeatedShortPause = null
@@ -1332,6 +1364,7 @@ class EngineHostActivity : Activity() {
     }
 
     private fun detachSurface() {
+        releaseTouch()
         val surface = videoSurface ?: return
         videoSurface = null
         appendLog("texture destroyed")
@@ -1339,12 +1372,29 @@ class EngineHostActivity : Activity() {
         runCatching { surface.release() }
     }
 
+    // Change how the existing texture is drawn. Never recreate the Surface or
+    // negotiate another video session in response to layout or output changes.
+    private fun fitPicture() {
+        val picture = sink?.mainPicture ?: return
+        val width = textureView.width
+        val height = textureView.height
+        if (!viewport.update(width, height, picture.width, picture.height, pictureTransform)) return
+        releaseTouch()
+        val rect = viewport.content ?: return
+        textureView.isOpaque = pictureTransform.isIdentity
+        textureView.setTransform(pictureTransform)
+        CarPlayDiagnostics.event(this, "fit window=${width}x$height video=${picture.width}x${picture.height} " +
+            "content=${rect.width}x${rect.height} offset=${rect.left},${rect.top}")
+    }
+
+    private fun releaseTouch() {
+        if (viewport.release()) runCatching { controller?.sendTouch(emptyList()) }
+    }
+
     private fun forwardTouch(event: MotionEvent) {
         val session = controller ?: return
-        val viewWidth = textureView.width
-        val viewHeight = textureView.height
-        if (viewWidth <= 0 || viewHeight <= 0) return
-        val contacts = CarPlayTouchMapper.contacts(event, viewWidth, viewHeight)
+        if (state != State.CONNECTED || videoSurface == null || backgroundHold || destroyRequested) return
+        val contacts = viewport.contacts(event) ?: return
         runCatching { session.sendTouch(contacts) }
     }
 
@@ -1428,6 +1478,7 @@ class EngineHostActivity : Activity() {
                             return@post
                         }
                         if (!wirelessSessions.activate(session, live)) return@post
+                        viewport.release() // Never forward an old drag or its release to a replacement phone.
                         stopListeningForMusic()
                         // A replacement requires its own first picture and deadline.
                         if (wirelessProgress.rendered || wirelessProgress.stage == WirelessStage.VIDEO)
@@ -1458,6 +1509,7 @@ class EngineHostActivity : Activity() {
                     // Decoder callbacks can beat the active notification. The controller sends
                     // only one first-frame event per wireless session, so replay the latched state.
                     if (wireless && session.hasRenderedMainFrame) onVideoFrameRendered(session)
+                    if (!wireless && initialFrames.get() > 0) statusView.pictureReady()
                 }
             }
 
@@ -1468,6 +1520,7 @@ class EngineHostActivity : Activity() {
                         CarPlayDiagnostics.event(applicationContext, "wireless ignored_inactive_end")
                         return@post
                     }
+                    releaseTouch()
                     stopListeningForMusic()
                     state = State.LINK_LOST
                     sink?.keepMediaFocus(false)
@@ -1499,12 +1552,8 @@ class EngineHostActivity : Activity() {
                         appendLog("first frame rendered +${elapsedSinceConnect()}ms")
                         CarPlayDiagnostics.event(applicationContext, "first_frame elapsed_ms=${elapsedSinceConnect()}")
                         fullscreen.restore()
-                        setStatus("CarPlay 已连接（画面已显示）")
-                        mainHandler.postDelayed({
-                            if (isCurrent(id) && state == State.CONNECTED &&
-                                (!wireless || wirelessSessions.ownsFrame(session, controller?.activeAirPlaySession())))
-                                statusView.visibility = View.GONE
-                        }, 1_200)
+                        // No click target should cover a map control once the picture is visible.
+                        if (state == State.CONNECTED) statusView.pictureReady()
                     }
                     if (ordinal == 3) logView.visibility = View.GONE
                 }
@@ -1532,16 +1581,18 @@ class EngineHostActivity : Activity() {
     private val holdHandler: Handler
         get() = holdHandlerInstance
 
-    private fun adoptHeldSession(): Boolean {
+    private fun adoptHeldSession(expected: AirPlaySession?): Boolean {
         val held = heldController ?: return false
         val transport = heldTransport
         val wireless = transport == CarPlayTransport.WIRELESS
         val changed = wireless && heldSettings?.canResumeWith(WirelessCarPlaySettings.read(this)) != true
+        if (expected != null && (held.activeAirPlaySession() !== expected ||
+                !CarPlayReturn.stillHeld(this, intent))) return false
         if (changed) CarPlayDiagnostics.event(this, "hold restart reason=wireless_settings_changed")
         if (changed || held.isClosed() || held.activeAirPlaySession() == null ||
             EnginePersistence.pairingResetRequested(this) ||
             wireless && requestedTransport() != CarPlayTransport.WIRELESS) {
-            releaseHeldSession()
+            if (expected == null) releaseHeldSession()
             return false
         }
         holdHandler.removeCallbacks(releaseHeldRunnable)
@@ -1569,7 +1620,7 @@ class EngineHostActivity : Activity() {
         held.attachUi(listener) { status -> reportStatus(id, status) }
         // Recheck after the listener swap. The background listener may have seen the last event.
         val live = held.activeAirPlaySession()
-        if (live == null) {
+        if (live == null || expected != null && live !== expected) {
             closeSessionOnly()
             return false
         }
@@ -1586,18 +1637,19 @@ class EngineHostActivity : Activity() {
             runCatching { sink?.refreshPicture(SCREEN_TYPE_MAIN) }
         }
         startKeepAliveService()
-        if (!wireless || wirelessProgress.rendered) statusView.visibility = View.GONE
+        if (!wireless || wirelessProgress.rendered) statusView.pictureReady()
         fullscreen.restore()
         listenForMusic()
         CarPlayDiagnostics.event(this, "hold resumed transport=$transport")
         appendLog("adopted background session")
-        runOnUiThread { logView.visibility = TextView.GONE }
+        runOnUiThread { logView.visibility = View.GONE }
         return true
     }
 
     private fun holdSessionAndFinish() {
         if (manualDisconnect || backgroundHold || state != State.CONNECTED || controller == null) return
         backgroundHold = true
+        releaseTouch()
         controller?.musicProjectionVisible = false
         stopListeningForMusic()
         heldMusicTrigger = musicTrigger
@@ -1671,8 +1723,19 @@ class EngineHostActivity : Activity() {
         else -> status.javaClass.simpleName
     }
 
+    private fun canRetryWired(): Boolean =
+        activeTransport == CarPlayTransport.WIRED && state == State.STARTING &&
+            airplayWaitStart > 0 && SystemClock.elapsedRealtime() - airplayWaitStart >= WiredRecovery.MANUAL_RETRY_MS
+
     private fun setStatus(message: String) {
-        statusView.text = message
+        val heading = when {
+            state == State.FAILED -> "CarPlay · 连接失败"
+            activeTransport == CarPlayTransport.WIRED -> "CarPlay · USB"
+            activeTransport != CarPlayTransport.WIRELESS -> "CarPlay"
+            directAttempt -> "CarPlay · Wi-Fi 直连"
+            else -> "CarPlay · 车机热点"
+        }
+        statusView.present(heading, message, state == State.FAILED || canRetryWired())
     }
 
     private fun appendLog(message: String) {
@@ -1681,15 +1744,17 @@ class EngineHostActivity : Activity() {
             val line = "[%d] %s".format((SystemClock.elapsedRealtime() / 1000) % 10000, message.take(60).replace("\n", " "))
             logLines.addLast(line)
             while (logLines.size > 20) logLines.removeFirst()
-            logView.text = logLines.joinToString("\n")
+            if (statusView.visibility == View.VISIBLE && logView.visibility == View.VISIBLE)
+                logView.text = logLines.takeLast(3).joinToString("\n")
         }
     }
 
     private fun showDiagnosticLog() {
-        val tail = logLines.toList().takeLast(8)
+        if (!diagnosticsEnabled || statusView.visibility != View.VISIBLE) return
+        val tail = logLines.takeLast(3)
         if (tail.isEmpty()) return
         logView.text = tail.joinToString("\n")
-        logView.visibility = TextView.VISIBLE
+        logView.visibility = View.VISIBLE
     }
 
     private fun onPhase(status: CarPlayStatus) {
@@ -1737,10 +1802,8 @@ class EngineHostActivity : Activity() {
         val waited = (SystemClock.elapsedRealtime() - airplayWaitStart) / 1000
         runOnUiThread {
             showDiagnosticLog()
-            statusView.visibility = TextView.VISIBLE
-            val tip = if (activeTransport == CarPlayTransport.WIRED &&
-                waited * 1000 >= WiredRecovery.MANUAL_RETRY_MS) "，点这里重新连接" else "…"
-            setStatus("等待 iPhone 打开 CarPlay（已 ${waited} 秒）$tip")
+            statusView.visibility = View.VISIBLE
+            setStatus("等待 iPhone 打开 CarPlay（已 ${waited} 秒）…")
         }
         mainHandler.postDelayed({ waitingProgress(id) }, 2_000)
     }
@@ -1760,6 +1823,26 @@ class EngineHostActivity : Activity() {
     }
 
     companion object {
+        private var pausedHost = WeakReference<EngineHostActivity>(null)
+
+        // Service requests and activity lifecycle events are serialized on the main thread.
+        internal fun returnableSession(context: Context, hold: String?): AirPlaySession? {
+            val host = if (hold != null) null else {
+                pausedHost.get()?.takeIf { it.canReturnToProjection() } ?: return null
+            }
+            val owner = (if (host != null) host.controller else heldController) ?: return null
+            if (owner.isClosed() || EnginePersistence.pairingResetRequested(context)) return null
+            val transport = if (host != null) host.activeTransport else heldTransport
+            if (transport == CarPlayTransport.WIRELESS) {
+                val settings = if (host != null) host.connectedSettings else heldSettings
+                if (settings?.canResumeWith(WirelessCarPlaySettings.read(context)) != true) return null
+                val usb = context.getSystemService(UsbManager::class.java)
+                if (runCatching { usb?.deviceList?.values?.any { it.vendorId == APPLE_VENDOR_ID } }
+                        .getOrNull() != false) return null
+            } else if (transport != CarPlayTransport.WIRED) return null
+            return owner.activeAirPlaySession()
+        }
+
         private val usbReopen = UsbReopen()
         private var connectedNode: UsbNode? = null
         @Volatile private var lastManualUsbClose = 0L

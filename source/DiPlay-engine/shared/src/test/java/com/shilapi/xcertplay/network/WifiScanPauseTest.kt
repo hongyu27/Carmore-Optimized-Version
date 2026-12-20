@@ -20,7 +20,7 @@ class WifiScanPauseTest {
         val acquisitions = mutableListOf<Pair<Any, () -> Boolean>>()
         val releases = mutableListOf<Any>()
         val control = object : WifiScanPauseControl {
-            override fun acquire(app: Context, owner: Any, current: () -> Boolean, log: (String) -> Unit) {
+            override fun acquire(app: Context, owner: Any, current: () -> Boolean, report: (WifiScanPauseSession.Outcome) -> Unit) {
                 acquisitions.add(owner to current)
             }
 
@@ -40,6 +40,26 @@ class WifiScanPauseTest {
         assertEquals(2, acquisitions.size)
         assertEquals(listOf(acquisitions[0].first), releases)
         assertTrue(acquisitions.none { it.second() })
+    }
+
+    @Test
+    fun diagnosticsReportOnlyKnownCodesAndIgnoreLateResults() {
+        lateinit var reply: (WifiScanPauseSession.Outcome) -> Unit
+        val control = object : WifiScanPauseControl {
+            override fun acquire(app: Context, owner: Any, current: () -> Boolean, report: (WifiScanPauseSession.Outcome) -> Unit) {
+                reply = report
+            }
+            override fun release(app: Context, owner: Any, log: (String) -> Unit) = Unit
+        }
+        val events = mutableListOf<Pair<Boolean, String>>()
+        val pause = WifiScanPause(context, {}, control) { paused, reason -> events.add(paused to reason) }
+        pause.pause()
+        reply(WifiScanPauseSession.Outcome(false, "adb-off"))
+        reply(WifiScanPauseSession.Outcome(false, "untrusted network details"))
+        reply(WifiScanPauseSession.Outcome(true, "done"))
+        pause.close()
+        reply(WifiScanPauseSession.Outcome(false, "denied"))
+        assertEquals(listOf(false to "adb-off", false to "unknown", true to "done"), events)
     }
 
     @Test

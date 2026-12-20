@@ -41,23 +41,33 @@ internal class VideoDecodeQueue(
     private val jobs = LinkedBlockingQueue<VideoJob>()
 
     data class Backlog(val pendingFrames: Int, val newestPendingReceivedNs: Long?)
+    private val emptyBacklog = Backlog(0, null)
 
     /** Called by the sole consumer after taking its current frame. Control jobs end this chain. */
     @Synchronized fun backlogAfterCurrent(): Backlog {
+        if (jobs.isEmpty()) return emptyBacklog
         var frames = 0
-        var newest: Long? = null
+        var newest = Long.MIN_VALUE
         for (job in jobs) {
             if (job !is VideoJob.Frame) break
             frames++
-            newest = newest?.let { maxOf(it, job.receivedNs) } ?: job.receivedNs
+            newest = maxOf(newest, job.receivedNs)
         }
-        return Backlog(frames, newest)
+        return if (frames == 0) emptyBacklog else Backlog(frames, newest)
     }
 
     @Synchronized fun offer(job: VideoJob) {
         if (job is VideoJob.Frame) {
-            val frames = jobs.filterIsInstance<VideoJob.Frame>()
-            if (frames.size >= maxFrames || frames.sumOf { it.nalus.size.toLong() } + job.nalus.size > maxBytes) {
+            // Keep controls in order without copying the queued frames on every packet.
+            var frames = 0
+            var bytes = job.nalus.size.toLong()
+            if (!jobs.isEmpty()) for (queued in jobs) {
+                if (queued !is VideoJob.Frame) continue
+                frames++
+                bytes += queued.nalus.size
+                if (frames >= maxFrames || bytes > maxBytes) break
+            }
+            if (frames >= maxFrames || bytes > maxBytes) {
                 discardFrames()
                 jobs.offer(VideoJob.Resync)
             }

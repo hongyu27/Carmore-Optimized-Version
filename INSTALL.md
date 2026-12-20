@@ -1,6 +1,6 @@
-# CarMore V1.2 R9（123）安装与使用教程
+# CarMore V1.3（124）安装与使用教程
 
-[**下载 123 车机安装包**](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.2-R9/CarMore-V1.2-R9-Release.apk) · [123 更新说明](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.2-R9) · [问题排查](KNOWN_ISSUES.md) · [返回首页](README.md)
+[**下载 V1.3 车机安装包**](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.3/CarMore-V1.3-Release.apk) · [V1.3 更新说明](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.3) · [问题排查](KNOWN_ISSUES.md) · [返回首页](README.md)
 
 **请停好车再操作。** 把 CarMore 装到安卓车机上，按手机选择连接方式。已经在用旧版的车主可先看[切换手机](#两部手机怎么切换)和[安卓手机退出后如何重连](#安卓手机与-carlife)。
 
@@ -11,11 +11,11 @@
 
 ## 把应用装到车机
 
-**建议使用安卓 7.0 及以上车机。** 已在安卓 7.0 模拟器上从 122 覆盖更新到 123。老车机还要看系统和图形支持情况。[查看兼容性说明](KNOWN_ISSUES.md#老车机能不能装)
+**建议使用安卓 7.0 及以上车机。** 下方旧版截图仅用于说明按钮位置。V1.3 的车机安装和实车表现请按[测试单](docs/V1.3/CarMore-124-Test.md)核对。老车机还要看系统和图形支持情况。[查看兼容性说明](KNOWN_ISSUES.md#老车机能不能装)
 
-1. 保留旧安装包。下载上方的 **CarMore-V1.2-R9-Release.apk**，复制到 U 盘，在车机文件管理器里点开。安装只需要这一个文件。已下载整个仓库的车主也可从 [delivery/V1.2-R9/](delivery/V1.2-R9/) 取同名文件。
-2. 确认来源后选「安装」或「更新」。123 沿用原签名，可直接覆盖同签名的旧版，保留配对和设置。遇到签名冲突或禁止安装，请记下提示，别卸载旧版或清空数据。安卓系统通常不允许旧版直接覆盖新版。
-3. 打开 CarMore，回到首页，点「关于与帮助」，核对右上角的版本为 **V1.2 R9（123）**。
+1. 保留旧安装包。下载上方的 **CarMore-V1.3-Release.apk**，复制到 U 盘，在车机文件管理器里点开。安装只需要这一个文件。已下载整个仓库的车主也可从 [delivery/V1.3/](delivery/V1.3/) 取同名文件。
+2. 确认来源后选「安装」或「更新」。124 沿用原签名，可直接覆盖同签名的旧版，保留配对和设置。遇到签名冲突或禁止安装，请记下提示，别卸载旧版或清空数据。安卓系统通常不允许旧版直接覆盖新版。
+3. 打开 CarMore，回到首页，点「关于与帮助」，核对右上角的版本为 **V1.3（124）**。
 4. 以前用原车蓝牙听歌的车主，升级后请先检查[无线音乐设置](#无线音乐设置)。覆盖安装会保留原来的选择。
 
 ![123 模拟器首页。点右上角的关于与帮助可核对版本。](docs/V1.2-R9/home.png)
@@ -110,6 +110,8 @@ CarPlay 出画面后，按车机返回键有两种选择。
 
 ## 画质与大小
 
+在「设置 → 画质调节」单独选 CarPlay 帧率。默认 30 帧。想试 60 帧，先选自动画质，彻底断开再连，停车后连续拖动地图 30 秒。开启会话日志后可在「诊断与日志 → 车机配置检查」看硬件建议、近期帧率和可用的画面尺寸。反馈时请区分所选帧率、实际收到和提交显示的帧率。固定系统栏、手机给出的比例可能造成少量留边。
+
 ![画质调节页面，大字体模拟画面](docs/R34界面/quality-1024.png)
 
 | 屏幕上的情况 | 建议 |
@@ -130,13 +132,17 @@ CarPlay 出画面后，按车机返回键有两种选择。
 2. 用能传数据的线接车机 USB 数据口。确认是自己的设备，按两边的提示授权。若手机只显示充电，可在手机的 USB 通知中改选「文件传输」，再按提示操作。
 3. 出画面后试试拖动地图、双指缩放和播放音乐。若停在等待页，按[连接排查步骤](KNOWN_ISSUES.md#carlife-一直等-usb-连接)检查。
 
-**线还插着，想先退出再连接**　投屏时按车机返回键，确认退出。手机也应结束投屏。再进安卓页或打开 Help 查看设置时，应用会等你手动连接。想继续用时，回到有线页，点一次左下角「有线重连」，等手机确认和画面出现。无需反复点击或删除车辆记录。
+**线还插着，想先退出再连接**　投屏时按车机返回键，确认退出。手机也应结束投屏。再进安卓页或打开 Help 查看设置时，应用会等你手动连接。想继续用时，回到有线页，点一次左下角「有线重连」，等手机确认和画面出现。主动退出后拔插、换口、打开应用都不能代替手动重连。无需删除车辆记录。
 
 ![123 有线等待页。左下角是有线重连，右下角是 Help。](docs/V1.2-R9/wired.png)
 
 ### CarLife 热点
 
-车机点「安卓手机 → 热点」。让车机和手机连到同一个网络，例如打开车机热点，让手机加入。打开手机上的 CarLife，按提示连接。若手机自动切换到了其他网络，请重新选回原网络。123 的无线 CarLife 仍待实测。
+车机点「安卓手机 → 热点」。让车机和手机连到同一个网络，例如打开车机热点，让手机加入。打开手机上的 CarLife，按提示连接。若手机自动切换到了其他网络，请重新选回原网络。主动退出后留在连接页，只有明确重连或确认才连接。
+
+- 手机仍在等待时，退出后约两分钟内可点一次「无线重连」。超过时间或取消过 CarWith，请从手机再发起。
+- 手机请求出现后，30 秒内点「确认连接」才开始连接。点「暂不连接」或让提示过期，都不会发起连接。「恢复手机请求」仅恢复提示。
+- 车机热点没有互联网时，手机可能暂时无网。请在手机选择使用移动数据，或断开该热点。
 
 ### CarLife 导航音量
 
@@ -173,4 +179,4 @@ CarPlay 出画面后，按车机返回键有两种选择。
 
 公开反馈请用[反馈清单](KNOWN_ISSUES.md#反馈时可以直接复制)，遮住个人信息，原始报告和日志保留在本地。
 
-[按现象查解决办法](KNOWN_ISSUES.md) · [123 引擎源码与工具 ZIP（开发用）](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.2-R9/CarMore-engine-source-V1.2-R9.zip) · [旧版 114 指南 PDF](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.1-R43/CarMore-114-CarPlay.pdf) · [旧版窄屏主菜单示意](docs/R34界面/settings-360.png) · [旧版 v1.0 说明](INSTALL-v1.0.md)
+[按现象查解决办法](KNOWN_ISSUES.md) · [V1.3 引擎源码与工具 ZIP（开发用）](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.3/CarMore-engine-source-V1.3.zip) · [旧版 114 指南 PDF](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.1-R43/CarMore-114-CarPlay.pdf) · [旧版窄屏主菜单示意](docs/R34界面/settings-360.png) · [旧版 v1.0 说明](INSTALL-v1.0.md)

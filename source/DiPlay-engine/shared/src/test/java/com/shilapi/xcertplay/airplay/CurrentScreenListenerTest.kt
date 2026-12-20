@@ -1,8 +1,18 @@
 package com.shilapi.xcertplay.airplay
 
+import android.graphics.SurfaceTexture
+import android.media.MediaCodec
+import android.media.MediaCrypto
+import android.media.MediaFormat
+import android.view.Surface
+import com.shilapi.xcertplay.media.AndroidMediaSink
 import java.io.Closeable
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,6 +23,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowMediaCodec
 
 /**
  * A replaced screen stream's thread may still be delivering when its successor starts. Its codec, config and
@@ -195,6 +206,61 @@ class CurrentScreenListenerTest {
         } finally {
             engine.onSessionClosed(session)
             session.close()
+        }
+    }
+
+    @Test fun replacingTheScreenPreservesHostStatsProtocolFirstFrameAndKeyframeRequests() {
+        val codec = object : ShadowMediaCodec.CodecConfig.Codec {
+            override fun process(input: ByteBuffer, output: ByteBuffer) = Unit
+            override fun onConfigured(format: MediaFormat?, surface: Surface?, crypto: MediaCrypto?, flags: Int) = Unit
+        }
+        ShadowMediaCodec.addDecoder(MediaFormat.MIMETYPE_VIDEO_AVC,
+            ShadowMediaCodec.CodecConfig(65536, 65536, codec))
+        val first = CountDownLatch(1)
+        val requested = CountDownLatch(1)
+        val sample = CountDownLatch(1)
+        val reports = CopyOnWriteArrayList<String>()
+        val session = testSession(object : AirPlaySessionListener {
+            override fun onVideoFrameRendered(session: AirPlaySession) { first.countDown() }
+            override fun onDebugLog(message: String) {
+                if (message.startsWith("Video recovery: requested keyframe")) requested.countDown()
+            }
+        })
+        val texture = SurfaceTexture(0)
+        val surface = Surface(texture)
+        val sink = AndroidMediaSink(surface = surface, mainVideoFrameRate = 60)
+        sink.onMainVideoDiagnostic = { message ->
+            reports += message
+            if (message.startsWith("video stats rx=")) sample.countDown()
+            // A failing host diagnostic must not break playback.
+            if (message.startsWith("decoder=")) error("observer failed")
+        }
+        val engine = CarPlayMediaEngine(sink)
+        try {
+            withSharedSecret(session)
+            for (id in 1L..2L) {
+                assertNotNull(engine.onScreen(session, 110, mapOf("streamConnectionID" to id)))
+            }
+            val stream = streamsOf(engine).getValue(CarPlayMediaEngine.StreamKey(session, 110))
+            val listener = listenerOf(stream as ScreenStream)
+            listener.onCodec(VideoCodec.H264)
+            listener.onConfig(byteArrayOf(1, 0x42, -64, 30, -1, -31, 0, 4, 0x67, 0x42, -64, 30, 1, 0, 2, 0x68, -50))
+            listener.onFrame(byteArrayOf(0, 0, 0, 1, 0x65, -120, -124, 0x21))
+            assertTrue(reports.toString(), first.await(5, TimeUnit.SECONDS))
+            assertTrue(session.hasRenderedMainFrame)
+            sink.refreshPicture(110)
+            assertTrue(requested.await(5, TimeUnit.SECONDS))
+            assertTrue(reports.toString(), sample.await(10, TimeUnit.SECONDS))
+            assertTrue(reports.any { it.startsWith("video stats rx=") && " queued=" in it })
+            assertTrue(reports.any { it == "first frame rendered" })
+        } finally {
+            engine.onSessionClosed(session)
+            session.close()
+            sink.close()
+            sink.awaitVideoReleased(5000)
+            surface.release()
+            texture.release()
+            ShadowMediaCodec.clearCodecs()
         }
     }
 

@@ -10,10 +10,12 @@ from zipfile import ZipFile
 HERE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(HERE), str(HERE.parent / "src/scripts")]
 from lib.axml import parse_axml
+import build
 import version118
+import version124
 
 
-class Version123Test(unittest.TestCase):
+class VersionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         base = os.environ.get("BASE") or HERE.parents[1] / "delivery/V1.2-R2/CarMore-V1.2-R2-Release.apk"
@@ -35,10 +37,27 @@ class Version123Test(unittest.TestCase):
         self.assertEqual(attrs["versionName"], "V1.2 R9")
         self.assertEqual(before["children"], after["children"])
 
-    def test_enginehost_uses_the_same_release(self):
+    def test_enginehost_uses_the_current_release(self):
         gradle = (HERE.parent / "DiPlay-engine/enginehost/build.gradle.kts").read_text(encoding="utf-8")
-        self.assertIn(f"versionCode = {version118.VERSION_CODE}\n", gradle)
-        self.assertIn(f'versionName = "{version118.VERSION_NAME}"\n', gradle)
+        self.assertIn(f"versionCode = {version124.VERSION_CODE}\n", gradle)
+        self.assertIn(f'versionName = "{version124.VERSION_NAME}"\n', gradle)
+
+    def test_v13_preserves_all_t2_activities_permissions_and_package(self):
+        old = build.manifest(self.original, development=True)
+        new = build.manifest(self.original, v13=True)
+        self.assertEqual(len(old), len(new))
+        before, after = parse_axml(old)[0], parse_axml(new)[0]
+        attrs = {name: value for _, name, value, _ in after["attrs"]}
+        self.assertEqual(attrs["package"], "com.unifiedconnect.app")
+        self.assertEqual(attrs["versionCode"], "124")
+        self.assertEqual(attrs["versionName"], "V1.3")
+        self.assertEqual(before["children"], after["children"])
+        for tree in (before, after):
+            tree["attrs"] = [a for a in tree["attrs"] if a[1] not in ("versionCode", "versionName")]
+        self.assertEqual(before, after)
+        for wrong in (old, new, self.original[:-1]):
+            with self.assertRaises(ValueError):
+                build.manifest(wrong, v13=True)
 
     def test_rejects_wrong_or_already_bumped_manifest(self):
         for wrong in (b"", self.original[:-1], version118.manifest(self.original)):
@@ -63,6 +82,38 @@ class Version123Test(unittest.TestCase):
                          '    const-string v17, "1.2 R9 (123)"\n')
         self.assertEqual(self.log.read_text(encoding="utf-8"),
                          '    const-string v2, "CarMore V1.2 R9 (123) Android connection log\\nAndroid "\n')
+
+    def test_v13_about_log_and_startup_must_all_match(self):
+        version118.patch(self.root)
+        about = self.about.read_bytes()
+        with self.assertRaises(ValueError):
+            version124.patch(self.root)
+        self.assertEqual(about, self.about.read_bytes())
+        startup = '    const-string v3, "engine started version=123 sdk="\n'
+        self.log.write_text(self.log.read_text() + startup)
+        self.assertEqual(version124.patch(self.root),
+                         {"com/unifiedconnect/app/AboutActivity.smali", "CarMoreDiagnostics.smali"})
+        self.assertEqual(self.about.read_text(), '    const-string v17, "1.3 (124)"\n')
+        self.assertEqual(self.log.read_text(),
+                         '    const-string v2, "CarMore V1.3 (124) Android connection log\\nAndroid "\n'
+                         '    const-string v3, "engine started version=124 sdk="\n')
+        with self.assertRaises(ValueError):
+            version124.patch(self.root)
+
+    def test_build_modes_are_independent(self):
+        self.assertEqual(len({build.engine_hash(), build.engine_hash(True), build.engine_hash(v13=True)}), 3)
+        for development in (False, True):
+            self.assertFalse(any(f.parent.name == 'java-v13' for f in build.helper_sources(development)))
+        sources = build.helper_sources(v13=True)
+        self.assertEqual(len({f.stem for f in sources}), len(sources))
+        self.assertEqual({f.stem for f in sources if f.parent.name == 'java-v13'},
+                         {'UsbCycle', 'UsbExit', 'WirelessExit', 'WirelessPrompt'})
+
+    def test_connect_service_guard_is_v13_only(self):
+        service = 'com/baidu/carlifevehicle/connect/ConnectService.smali'
+        self.assertNotIn(service, build.expected_targets())
+        self.assertNotIn(service, build.expected_targets(development=True))
+        self.assertEqual(build.expected_targets(v13=True), build.expected_targets(True) | {service})
 
     def test_missing_or_duplicate_anchor_leaves_both_inputs_alone(self):
         about = self.about.read_bytes()

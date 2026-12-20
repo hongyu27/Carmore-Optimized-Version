@@ -24,6 +24,7 @@ class AudioRebufferDiagnosticsTest {
 
         TestTrack.capacity = plan.trackBufferBytes
         TestTrack.queued = threshold / 2
+        TestTrack.head = 0
         TestTrack.playing = true
 
         val track = AudioTrack.Builder()
@@ -139,8 +140,10 @@ class AudioRebufferDiagnosticsTest {
                 set("lastPcmWriteNs", System.nanoTime())
                 bufferProgress.written(threshold)
 
-                // Simulate hardware underrun (head position equals written samples)
-                bufferProgress.queuedBytes(threshold / 4) // Advance head
+                // Each completed cycle writes another threshold of PCM during recovery.
+                // A real head advances cumulatively and cannot exceed the frames written.
+                TestTrack.head = (2 * it + 1) * threshold / 4
+                TestTrack.queued = 0
 
                 type.getDeclaredMethod("maintainPlaybackBuffer").apply { isAccessible = true }.invoke(renderer)
 
@@ -197,7 +200,7 @@ class AudioRebufferDiagnosticsTest {
 
     @Implements(AudioTrack::class)
     class TestTrack {
-        @Implementation fun getPlaybackHeadPosition() = 100_000
+        @Implementation fun getPlaybackHeadPosition() = head
         @Implementation fun getUnderrunCount() = 2
         @Implementation fun pause() { playing = false }
         @Implementation fun play() { playing = true }
@@ -206,6 +209,7 @@ class AudioRebufferDiagnosticsTest {
             return size
         }
         companion object {
+            var head = 0
             var capacity = 0
             var queued = 0
             var playing = true

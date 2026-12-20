@@ -19,6 +19,7 @@ internal class HomeWirelessEntry(private val home: Activity) :
     private val decor = home.window.decorView
     private var resumed = false
     private var handled = false
+    private val returns = HomeReturnVisits(StartupRouter.launcherHold(home))
     private var dismissSwitchPrompt: (() -> Unit)? = null
     @Volatile private var visit = 0
     private val modes = home.getSharedPreferences("unified_mode", Context.MODE_PRIVATE)
@@ -41,7 +42,7 @@ internal class HomeWirelessEntry(private val home: Activity) :
     fun install() {
         disarmLegacyResume()
         modes.registerOnSharedPreferenceChangeListener(modeListener)
-        dismissSwitchPrompt = HomePhoneSwitch.install(home) { visit }
+        dismissSwitchPrompt = HomePhoneSwitch.install(home, { visit }, returns::cancel)
         home.application.registerActivityLifecycleCallbacks(this)
     }
 
@@ -49,8 +50,17 @@ internal class HomeWirelessEntry(private val home: Activity) :
         if (!resumed || handled || !home.hasWindowFocus() || home.isFinishing || home.isDestroyed)
             return@Runnable
         handled = true
-        if (StartupRouter.suppressHomeRadio(home)) return@Runnable
         val current = visit
+        val hold = returns.hold
+        if (returns.eligible && (hold != null || StartupRouter.appleBusy(home)) &&
+            StartupRouter.mayRestoreFromHome(home, hold)) {
+            CarPlayReturn.request(home, hold) {
+                current == visit && resumed && returns.eligible && home.hasWindowFocus() &&
+                    !home.isFinishing && !home.isDestroyed && StartupRouter.mayRestoreFromHome(home, hold)
+            }
+            return@Runnable
+        }
+        if (StartupRouter.suppressHomeRadio(home)) return@Runnable
         WirelessModeSwitch.onHomeEntry(home.applicationContext, { current != visit }) { direct, result ->
             val hint = WirelessModeSwitch.problem(direct, result) ?: return@onHomeEntry
             decor.post {
@@ -67,8 +77,15 @@ internal class HomeWirelessEntry(private val home: Activity) :
     }
 
     override fun onActivityResumed(activity: Activity) {
-        if (activity !== home || resumed) return
+        if (activity !== home) {
+            // Settings, diagnostics and tutorials live in this process. Projection
+            // activities live in separate processes and do not enter this branch.
+            returns.internalPage()
+            return
+        }
+        if (resumed) return
         StartupRouter.claimHome(home)
+        returns.resume(StartupRouter.heldToken(home))
         resumed = true
         handled = false
         decor.viewTreeObserver.addOnWindowFocusChangeListener(this)
@@ -95,7 +112,9 @@ internal class HomeWirelessEntry(private val home: Activity) :
     override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
     override fun onActivityStarted(activity: Activity) = Unit
-    override fun onActivityStopped(activity: Activity) = Unit
+    override fun onActivityStopped(activity: Activity) {
+        if (activity === home) returns.stop()
+    }
 
     companion object {
         // The shell's ModeProvider lives in this process. A persisted selection alone

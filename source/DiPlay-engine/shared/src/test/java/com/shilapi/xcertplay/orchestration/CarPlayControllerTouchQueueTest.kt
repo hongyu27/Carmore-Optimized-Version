@@ -67,6 +67,14 @@ class CarPlayControllerTouchQueueTest {
             controller.awaitClosed(2_000)
         }
 
+        fun changePhone(other: Rig) = field(controller, "activeSession", other.session)
+
+        fun awaitTouchIdle() {
+            val queue = controller.javaClass.getDeclaredField("touchExecutor").apply { isAccessible = true }
+                .get(controller) as java.util.concurrent.ExecutorService
+            queue.submit {}.get(10, TimeUnit.SECONDS)
+        }
+
         /** Reports in send order, one string per report: the slots that are down or have a position. */
         fun reports(): List<String> {
             val decoder = ControlCipher(ByteArray(32) { 2 }, ByteArray(32) { 1 })
@@ -163,6 +171,72 @@ class CarPlayControllerTouchQueueTest {
                 ),
                 rig.reports(),
             )
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun switchingPhonesWithTheSamePointerIdStartsWithANewPress() {
+        val old = Rig(stall = true)
+        val next = Rig(stall = false)
+        try {
+            val controller = old.controller
+            controller.sendTouch(listOf(finger(7, 0)))
+            assertTrue(old.wire.started.await(20, TimeUnit.SECONDS))
+            controller.sendTouch(listOf(finger(7, 12)))
+            old.changePhone(next)
+            controller.sendTouch(listOf(finger(7, 30)))
+            controller.sendTouch(listOf(finger(7, 31)))
+            controller.sendTouch(listOf(finger(7, 32)))
+            controller.sendTouch(listOf(finger(7, 33, down = false)))
+            old.wire.release()
+            old.awaitTouchIdle()
+            assertEquals(listOf("0:1@${px(finger(7, 30))}", "0:1@${px(finger(7, 32))}",
+                "0:0@${px(finger(7, 33))}"), next.reports())
+            assertEquals(listOf("0:1@${px(finger(7, 0))}"), old.reports())
+        } finally {
+            old.close()
+            next.close()
+        }
+    }
+
+    @Test fun queuedReleaseStaysOnTheOldPhoneWithoutReplayingItsStaleDrag() {
+        val old = Rig(stall = true)
+        val next = Rig(stall = false)
+        try {
+            old.controller.sendTouch(listOf(finger(7, 0)))
+            assertTrue(old.wire.started.await(20, TimeUnit.SECONDS))
+            old.controller.sendTouch(listOf(finger(7, 12)))
+            old.controller.sendTouch(listOf(finger(7, 14, down = false)))
+            old.changePhone(next)
+            old.wire.release()
+            old.awaitTouchIdle()
+            assertEquals(listOf("0:1@${px(finger(7, 0))}", "0:0@${px(finger(7, 0))}"), old.reports())
+            assertEquals(0, next.wire.writes)
+        } finally {
+            old.close()
+            next.close()
+        }
+    }
+
+    @Test fun reorderedPointerIdsZeroAndThirtyOneKeepPinchSlotsAndBothReleases() {
+        val rig = Rig(stall = true)
+        try {
+            val a = finger(0, 0)
+            val b = finger(3, 10).copy(id = 31)
+            val moved = finger(3, 20).copy(id = 31)
+            rig.controller.sendTouch(listOf(a))
+            assertTrue(rig.wire.started.await(20, TimeUnit.SECONDS))
+            rig.controller.sendTouch(listOf(a, b))
+            rig.controller.sendTouch(listOf(a, b))
+            rig.controller.sendTouch(listOf(moved, a))
+            rig.controller.sendTouch(listOf(moved, a.copy(down = false)))
+            rig.controller.sendTouch(listOf(moved.copy(down = false)))
+            rig.wire.release()
+            rig.awaitTouchIdle()
+            assertEquals(listOf("0:1@${px(a)}", "0:1@${px(a)} 1:1@${px(b)}",
+                "0:1@${px(a)} 1:1@${px(moved)}", "0:0@${px(a)} 1:1@${px(moved)}",
+                "1:0@${px(moved)}"), rig.reports())
         } finally {
             rig.close()
         }

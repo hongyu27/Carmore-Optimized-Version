@@ -104,6 +104,36 @@ class AndroidMediaSinkCodecDetachTest {
         Thread.setDefaultUncaughtExceptionHandler(previousHandler)
     }
 
+    @Test fun outputSizeFollowsOnlyTheCurrentMainDecoderAndOutlivesTheUi() {
+        val sink = configuredSink(newSurface())
+        val seen = mutableListOf<MainPicture>()
+        val owner = mainDecoder(sink)
+        val output = owner.javaClass.getDeclaredMethod("logOutputFormat", MediaFormat::class.java)
+            .apply { isAccessible = true }
+        fun report(decoder: Any, w: Int, h: Int) {
+            output.invoke(decoder, MediaFormat.createVideoFormat("video/avc", w, h))
+        }
+        sink.onMainPictureChanged = {
+            assertFalse(Thread.holdsLock(sink.field<Any>("videoOwnershipLock")))
+            seen.add(sink.mainPicture)
+        }
+        report(owner, 1920, 720)
+        report(owner, 1920, 720)
+        report(owner, 0, 0)
+        assertEquals(listOf(MainPicture(1920, 720)), seen)
+        sink.onMainPictureChanged = null // background hold
+        report(owner, 1280, 480)
+        assertEquals(MainPicture(1280, 480), sink.mainPicture)
+        assertEquals(1, seen.size)
+        sink.onMainPictureChanged = { seen.add(sink.mainPicture) }
+        sink.onScreenStreamActive(110, false)
+        report(owner, 1920, 1080) // a retired worker cannot resize the replacement
+        assertEquals(MainPicture(1280, 480), sink.mainPicture)
+        assertEquals(1, seen.size)
+        sink.close()
+        assertNull(sink.onMainPictureChanged)
+    }
+
     @Test fun smoothVideoParksTheMainDecoderOnAConsumerDrainedOffTheMainThread() {
         val a = newSurface()
         val sink = configuredSink(a)

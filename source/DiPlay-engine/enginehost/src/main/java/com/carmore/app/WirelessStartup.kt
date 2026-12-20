@@ -101,6 +101,9 @@ internal class WirelessSetup(
                 val result = WirelessModeSwitch.match(context.applicationContext, direct,
                     WirelessModeSwitch.Source.PROJECTION) { Thread.currentThread().isInterrupted }
                 entryIssue(context, direct, result)?.let { return WirelessSetup(issue = it) }
+            } else if (settings.enabled && StartupRouter.androidOwnsConnection(context.applicationContext)) {
+                // Automatic retries bypass match(). Never restart a stale wireless attempt.
+                return WirelessSetup(issue = SetupIssue.SWITCH_CANCELLED)
             }
             val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
                 ?: return WirelessSetup(issue = SetupIssue.BLUETOOTH_UNAVAILABLE)
@@ -133,6 +136,7 @@ internal class WirelessSetup(
             // Some Android 8 head units expose the saved configuration only while tethering.
             // Do not reject auto-start before it has had a chance to create that interface.
             if (manual == null && actual == null && settings.autoHotspot && enabled != true) {
+                if (StartupRouter.androidOwnsConnection(app)) return WirelessSetup(issue = SetupIssue.SWITCH_CANCELLED)
                 val result = CarHotspotTethering.enable(app,
                     isCancelled = { Thread.currentThread().isInterrupted }, log = {})
                 CarPlayDiagnostics.event(app, "hotspot_enable result=$result")

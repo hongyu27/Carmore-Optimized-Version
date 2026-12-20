@@ -82,6 +82,17 @@ object StartupRouter {
     internal fun heldToken(context: Context) =
         validStamp(context, marker(context), ":diplay")?.takeIf { it.split(',')[1] == "hold" }
 
+    // The shell can be reclaimed while the private engine keeps playing. The
+    // launcher then creates a new home, with no previous onStop in this process.
+    // Capture the original intent before applyIfNeeded rewrites its action.
+    internal fun launcherHold(home: Activity): String? {
+        val entry = home.intent ?: return null
+        if (entry.action != Intent.ACTION_MAIN || !entry.hasCategory(Intent.CATEGORY_LAUNCHER) ||
+            entry.getBooleanExtra(ROUTED, false) ||
+            entry.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return null
+        return heldToken(home)
+    }
+
     private fun pending(context: Context) = File(context.filesDir, "android-start-pending")
     private fun closing(context: Context) = File(context.filesDir, "carplay-closing")
     private var currentHome = WeakReference<Activity>(null)
@@ -178,6 +189,19 @@ object StartupRouter {
         androidHome.get()?.let { it === context || it.applicationContext === context } == true ||
             context.getSharedPreferences("unified_mode", Context.MODE_PRIVATE).getString("mode", "") == "android" ||
             pendingAndroid(context) != null || blockAutomaticEntry(context) || appleClosing(context)
+
+    // A hold may be resumed only for the exact home visit that observed it. Never
+    // treat a disconnect, a pending CarLife selection or a teardown as an idle home.
+    internal fun mayRestoreApple(context: Context, hold: String?): Boolean {
+        val current = validStamp(context, marker(context), ":diplay")
+        return current == hold && (current == null || current.split(',')[1] == "hold") &&
+            !appleClosing(context) && !androidOwnsConnection(context)
+    }
+
+    internal fun mayRestoreFromHome(home: Activity, hold: String?) =
+        isCurrentHome(home) && androidHome.get() !== home &&
+            home.getSharedPreferences("unified_mode", Context.MODE_PRIVATE).getString("mode", "") != "android" &&
+            mayRestoreApple(home, hold)
 
     internal fun forgetHome(home: Activity) {
         if (isCurrentHome(home)) {
@@ -294,7 +318,9 @@ object StartupRouter {
             CarPlayDiagnostics.event(activity, "startup android selected=$ready")
             return
         }
-        if (target != "apple" || androidOwnsConnection(activity)) return
+        // A live engine will be queried after home gets focus. A regular startup
+        // intent here would also start a fresh connection if that session ended.
+        if (target != "apple" || androidOwnsConnection(activity) || appleBusy(activity)) return
         val intent = Intent(Intent.ACTION_MAIN).apply {
             setClassName(activity, APPLE_ACTIVITY)
             addCategory(Intent.CATEGORY_LAUNCHER)

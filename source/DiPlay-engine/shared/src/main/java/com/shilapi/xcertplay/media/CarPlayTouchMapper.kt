@@ -11,7 +11,10 @@ object CarPlayTouchMapper {
     fun contacts(event: MotionEvent, viewWidth: Int, viewHeight: Int): List<AirPlayContact> =
         contacts(event, CarPlayVideoLayout(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat()))
 
-    fun contacts(event: MotionEvent, content: CarPlayVideoLayout): List<AirPlayContact> {
+    fun contacts(event: MotionEvent, content: CarPlayVideoLayout): List<AirPlayContact> =
+        contacts(event, content, -1)
+
+    fun contacts(event: MotionEvent, content: CarPlayVideoLayout, pointerMask: Int): List<AirPlayContact> {
         val width = content.width.coerceAtLeast(1f)
         val height = content.height.coerceAtLeast(1f)
         val action = event.actionMasked
@@ -20,9 +23,11 @@ object CarPlayTouchMapper {
         val count = event.pointerCount
         val contacts = ArrayList<AirPlayContact>(count)
         for (index in 0 until count) {
+            val pointer = event.getPointerId(index)
+            if ((pointerMask and (1 shl pointer)) == 0) continue
             contacts.add(
                 AirPlayContact(
-                    id = event.getPointerId(index),
+                    id = pointer,
                     x = ((event.getX(index) - content.left).toDouble() / width).coerceIn(0.0, 1.0),
                     y = ((event.getY(index) - content.top).toDouble() / height).coerceIn(0.0, 1.0),
                     down = !allUp && index != liftedIndex,

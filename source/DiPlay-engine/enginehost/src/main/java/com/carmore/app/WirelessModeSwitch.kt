@@ -20,6 +20,7 @@ internal object WirelessModeSwitch {
     enum class Source { HOME, SETTINGS, PROJECTION }
 
     interface Radio {
+        fun carLifeBusy(): Boolean = false
         fun wifi(): Boolean
         fun wifiChanging(): Boolean = false
         fun hotspot(): Boolean?
@@ -41,7 +42,9 @@ internal object WirelessModeSwitch {
         val app = context.applicationContext
         worker.execute {
             val result = match(app, direct, Source.SETTINGS) { generation.get() != id }
-            if (generation.get() == id) finished(result)
+            // Android may claim the network while the settings row is disabled.
+            // Always let that row finish, but never report stale success.
+            finished(if (generation.get() == id) result else Result.CANCELLED)
         }
     }
 
@@ -72,7 +75,10 @@ internal object WirelessModeSwitch {
 
         val result = try {
             serialized(app, ::stale) {
-                val radio = AndroidRadio(app)
+                val radio = AndroidRadio(app, source)
+                // Settings and :diplay do not share the home screen's cached mode.
+                // Check after taking the lock, then again at each actual change.
+                if (radio.carLifeBusy()) return@serialized Result.CANCELLED
                 // On firmware hiding the AP state, a saved manual configuration may
                 // still work. Do not cycle an invisible AP just to discover its state.
                 if (!direct && source != Source.SETTINGS && radio.hotspot() == null) {
@@ -134,10 +140,13 @@ internal object WirelessModeSwitch {
         val hotspot = radio.hotspot() == true
         // Let Android hand Wi-Fi over to its existing AP. Never write credentials
         // or turn off a working network before permission has been granted.
-        if (!direct) return if (hotspot) Result.READY else radio.startHotspot(cancelled)
+        if (!direct) {
+            if (radio.carLifeBusy()) return Result.CANCELLED
+            return if (hotspot) Result.READY else radio.startHotspot(cancelled)
+        }
         if (hotspot) {
             if (!radio.permitted()) return Result.PERMISSION_REQUIRED
-            if (cancelled()) return Result.CANCELLED
+            if (cancelled() || radio.carLifeBusy()) return Result.CANCELLED
             if (!radio.stopHotspot()) return Result.FAILED
             // Once Android has accepted stop, keep the lock through shutdown even if
             // home loses focus. A subsequent projection must not submit a second stop.
@@ -155,7 +164,7 @@ internal object WirelessModeSwitch {
             if (++polls > 30) return Result.TIMED_OUT
             wait()
         }
-        if (cancelled()) return Result.CANCELLED
+        if (cancelled() || radio.carLifeBusy()) return Result.CANCELLED
         if (radio.wifi()) return Result.READY
         if (!radio.startWifi()) return Result.FAILED
         repeat(40) {
@@ -166,8 +175,12 @@ internal object WirelessModeSwitch {
         return Result.TIMED_OUT
     }
 
-    private class AndroidRadio(private val app: Context) : Radio {
+    private class AndroidRadio(private val app: Context, private val source: Source) : Radio {
         private val manager = app.getSystemService(WifiManager::class.java)
+        // Worker only. Keep service queries out of the lock/radio polling loops.
+        override fun carLifeBusy() = StartupRouter.androidOwnsConnection(app).also {
+            if (it) CarPlayDiagnostics.event(app, "mode_switch source=$source blocked=carlife")
+        }
         override fun wifi() = manager?.isWifiEnabled == true
         override fun wifiChanging() = when (manager?.wifiState) {
             WifiManager.WIFI_STATE_DISABLING, WifiManager.WIFI_STATE_ENABLING -> true
@@ -180,7 +193,9 @@ internal object WirelessModeSwitch {
             CarHotspotTethering.enable(app, isCancelled = cancelled, log = {})
 
         @Suppress("DEPRECATION")
-        override fun startWifi() = manager?.setWifiEnabled(true) == true
+        override fun startWifi() = (manager?.setWifiEnabled(true) == true).also {
+            CarPlayDiagnostics.event(app, "mode_switch source=$source start_wifi_accepted=$it")
+        }
 
         override fun hotspotReleased(): Boolean {
             // isWifiApEnabled becomes false already at DISABLING (10), when Android 8 can
@@ -202,7 +217,9 @@ internal object WirelessModeSwitch {
             return runCatching {
                 ConnectivityManager::class.java.getMethod("stopTethering", Int::class.javaPrimitiveType)
                     .invoke(connectivity, 0)
-            }.isSuccess
+            }.isSuccess.also {
+                CarPlayDiagnostics.event(app, "mode_switch source=$source stop_hotspot_requested=$it")
+            }
         }
     }
 }

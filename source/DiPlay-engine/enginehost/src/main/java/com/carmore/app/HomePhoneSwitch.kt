@@ -93,7 +93,7 @@ internal object HomePhoneSwitch {
     }
 
     /** Return a hook for the home lifecycle to discard unanswered prompts. */
-    fun install(home: Activity, visit: () -> Int = { 0 }): () -> Unit {
+    fun install(home: Activity, visit: () -> Int = { 0 }, onSelection: () -> Unit = {}): () -> Unit {
         StartupRouter.claimHome(home)
         installStatus(home)
         // The original listener on L0 calls l(false, "android"). Resolve all three
@@ -110,6 +110,7 @@ internal object HomePhoneSwitch {
         android.setOnClickListener {
             if (switching || confirmation != null || !android.isEnabled || home.isFinishing || home.isDestroyed ||
                 !StartupRouter.isCurrentHome(home)) return@setOnClickListener
+            onSelection()
             fun retry(message: String, token: String? = null) {
                 if (token != null) StartupRouter.endPending(home, token)
                 Toast.makeText(home, message, Toast.LENGTH_LONG).show()

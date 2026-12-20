@@ -10,7 +10,8 @@ import java.io.IOException
 internal object CarPlayDisplayScale {
     // iOS sizes the controls using the physical width. Keep the native video pixels
     // and the touch surface independent of the requested control size.
-    fun display(width: Int, height: Int, lowRam: Boolean, scale: Int): AirPlayDisplayConfig {
+    fun display(width: Int, height: Int, lowRam: Boolean, scale: Int,
+                fps: Int = CarPlayFrameRate.DEFAULT): AirPlayDisplayConfig {
         val w = width.coerceAtLeast(2)
         val h = height.coerceAtLeast(2)
         val limit = if (lowRam) minOf(1.0, 1280.0 / w, 720.0 / h) else 1.0
@@ -22,7 +23,7 @@ internal object CarPlayDisplayScale {
             widthPixels = pixelsX, heightPixels = pixelsY,
             widthPhysicalMm = widthMm,
             heightPhysicalMm = (widthMm.toDouble() * pixelsY / pixelsX).roundToInt().coerceAtLeast(1),
-            fps = 30, primaryInputDevice = 1,
+            fps = CarPlayFrameRate.normalize(fps), primaryInputDevice = 1,
         )
     }
 

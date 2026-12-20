@@ -5,6 +5,10 @@ import unittest
 
 
 ROOT = Path(sys.argv.pop(1))
+V13 = '--v13' in sys.argv
+if V13:
+    sys.argv.remove('--v13')
+VERSION = 'V1.3 (124)' if V13 else 'V1.2 R9 (123)'
 EVENT = 'LCarMoreDiagnostics;->event(Ljava/lang/String;)V'
 
 
@@ -17,16 +21,21 @@ def body(name, signature):
 
 
 class Phone119Test(unittest.TestCase):
+    def test_about_version_uses_existing_localized_prefix(self):
+        about = (ROOT / 'com/unifiedconnect/app/AboutActivity.smali').read_text(encoding='utf-8')
+        self.assertEqual(about.count(f'const-string v17, "{VERSION[1:]}"'), 1)
+
     def test_distinguish_engine_run_and_local_channels_from_phone(self):
         diag = 'CarMoreDiagnostics'
         start = body(diag, 'start(Landroid/content/Context;)V')
-        self.assertIn('"engine started version=123 sdk="', start)
+        code = 124 if V13 else 123
+        self.assertIn(f'"engine started version={code} sdk="', start)
         ready = body(diag, 'connected()V')
         self.assertIn('"local channels ready mode="', ready)
         self.assertNotIn('"session connected mode="', ready)
         self.assertIn('->connectedAt:J', ready)
         export = body(diag, 'writeSnapshot(Landroid/content/Context;Ljava/io/OutputStream;)V')
-        self.assertIn('V1.2 R9 (123) Android connection log', export)
+        self.assertIn(f'CarMore {VERSION} Android connection log', export)
         self.assertIn('Columns: epochMs, elapsedRealtimeMs, event', export)
         self.assertLess(export.index('"previous.log"'), export.index('"current.log"'))
 

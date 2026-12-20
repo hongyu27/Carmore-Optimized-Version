@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -24,6 +25,12 @@ class SettingsActivity : Activity() {
     private lateinit var scroll: ScrollView
     private var showingQuality = false
     private var menuScroll = 0
+    private var compact = false
+    private val blockGap get() = when {
+        compact -> COMPACT_BLOCK_GAP_DP
+        showingQuality -> QUALITY_GAP_DP
+        else -> SETTINGS_BLOCK_GAP_DP
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -32,11 +39,12 @@ class SettingsActivity : Activity() {
         window.navigationBarColor = theme.background
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
 
+        compact = resources.configuration.screenHeightDp in 1..COMPACT_HEIGHT_DP
         val root = FrameLayout(this).apply { setBackgroundColor(theme.background) }
         scroll = ScrollView(this).apply { isFillViewport = true }
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(24), dp(24), dp(40))
+            setPadding(dp(24), dp(if (compact) COMPACT_BLOCK_GAP_DP else 24), dp(24), dp(40))
         }
         scroll.addView(
             content,
@@ -62,8 +70,11 @@ class SettingsActivity : Activity() {
         content.removeAllViews()
         scroll.post { if (!showingQuality) scroll.scrollTo(0, menuScroll) }
         content.addView(title("设置", theme))
-        content.addView(subtitle("CarMore 统一连接", theme))
-        content.addView(space(SETTINGS_BLOCK_GAP_DP))
+        // Save space only on the shortest panels. Quality instructions always stay visible.
+        if (resources.configuration.screenHeightDp !in 1..SHORT_HEIGHT_DP) {
+            content.addView(subtitle("CarMore 统一连接", theme))
+        }
+        content.addView(space(blockGap))
 
         content.addView(card("启动时进入", startupLabel(), theme) { chooseStartupMode() })
         content.addView(card("无线 CarPlay", wirelessLabel(), theme) {
@@ -72,7 +83,8 @@ class SettingsActivity : Activity() {
         content.addView(card("显示比例", "图标和文字 ${CarPlayDisplayScale.read(this)}% · 重连后生效", theme) {
             chooseScale()
         })
-        content.addView(card("画质调节", "CarPlay · ${CarPlayQuality.read(this).title} · 重连后生效", theme) {
+        content.addView(card("画质调节",
+            "CarPlay · ${CarPlayQuality.read(this).title} · ${CarPlayFrameRate.read(this)} 帧 · 重连后生效", theme) {
             menuScroll = scroll.scrollY
             showQuality()
         })
@@ -103,7 +115,7 @@ class SettingsActivity : Activity() {
 
     private fun title(text: String, theme: Theme): TextView = TextView(this).apply {
         this.text = text
-        textSize = 28f
+        textSize = if (compact) 20f else 28f
         setTypeface(typeface, Typeface.BOLD)
         setTextColor(theme.text)
         setPadding(0, 0, 0, dp(4))
@@ -122,7 +134,13 @@ class SettingsActivity : Activity() {
     private fun card(title: String, desc: String, theme: Theme, onClick: () -> Unit): View {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(16), dp(18), dp(16))
+            val inset = dp(when {
+                compact -> COMPACT_CARD_INSET_DP
+                showingQuality -> QUALITY_CARD_INSET_DP
+                else -> 16
+            })
+            minimumHeight = dp(MIN_CARD_HEIGHT_DP)
+            setPadding(dp(18), inset, dp(18), inset)
             background = GradientDrawable().apply {
                 cornerRadius = dp(16).toFloat()
                 setColor(theme.surface)
@@ -141,13 +159,13 @@ class SettingsActivity : Activity() {
             text = desc
             textSize = 13f
             setTextColor(theme.secondary)
-            setPadding(0, dp(6), 0, 0)
+            setPadding(0, dp(if (compact) COMPACT_DESCRIPTION_GAP_DP else 6), 0, 0)
         })
         val params = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
         )
-        params.bottomMargin = dp(SETTINGS_BLOCK_GAP_DP)
+        params.bottomMargin = dp(blockGap)
         card.layoutParams = params
         return card
     }
@@ -234,14 +252,91 @@ class SettingsActivity : Activity() {
             }.setNegativeButton("取消", null).show()
     }
 
+    private fun frameRateRow(theme: Theme): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            isBaselineAligned = false
+        }
+        fun choice(label: String) = Button(this).apply {
+            text = label
+            textSize = 16f
+            isAllCaps = false
+            setSingleLine(false)
+            ellipsize = null
+            gravity = Gravity.CENTER
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = dp(MIN_CARD_HEIGHT_DP)
+            minimumHeight = minHeight
+            stateListAnimator = null
+            val pad = dp(QUALITY_GAP_DP)
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(MIN_CARD_HEIGHT_DP / 3).toFloat()
+            }
+            row.addView(this, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                if (row.childCount != 0) marginStart = dp(blockGap)
+            })
+        }
+        val standard = choice("30 帧（默认）")
+        val high = choice("60 帧")
+        fun mark(button: Button, selected: Boolean) {
+            button.isSelected = selected
+            button.setTextColor(if (selected) theme.surface else theme.text)
+            (button.background as GradientDrawable).apply {
+                setColor(if (selected) theme.accent else theme.surface)
+                setStroke(dp(1), if (selected) theme.accent else theme.outline)
+            }
+        }
+        fun select(fps: Int) {
+            mark(standard, fps == CarPlayFrameRate.DEFAULT)
+            mark(high, fps == CarPlayFrameRate.HIGH)
+        }
+        fun save(fps: Int) {
+            if (saveForReconnect { CarPlayFrameRate.save(this, fps) }) select(fps)
+        }
+        select(CarPlayFrameRate.read(this))
+        standard.setOnClickListener {
+            if (!standard.isSelected) save(CarPlayFrameRate.DEFAULT)
+        }
+        high.setOnClickListener {
+            if (!high.isSelected) {
+                val confirm = AlertDialog.Builder(this, SettingsTheme.dialogTheme(this))
+                if (resources.configuration.screenHeightDp in 1..SHORT_HEIGHT_DP) {
+                    // A 132dp viewport cannot accommodate the system message
+                    // insets, enlarged text and the two standard action buttons.
+                    val message = TextView(confirm.context).apply {
+                        text = "改为 60 帧？下次重连生效。"
+                        textSize = 14f
+                        gravity = Gravity.CENTER
+                        val pad = dp(COMPACT_BLOCK_GAP_DP)
+                        setPadding(pad, pad, pad, pad)
+                    }
+                    confirm.setView(ScrollView(confirm.context).apply { addView(message) })
+                } else {
+                    confirm.setMessage("60 帧需要手机和车机支持。彻底断开 CarPlay 后重连生效。")
+                }
+                confirm
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("启用 60 帧") { _, _ -> save(CarPlayFrameRate.HIGH) }
+                    .show()
+            }
+        }
+        return row
+    }
+
     private fun showQuality() {
         showingQuality = true
         content.removeAllViews()
         val theme = appTheme()
         val selected = CarPlayQuality.read(this)
         content.addView(title("画质调节", theme))
-        content.addView(subtitle("只影响 CarPlay。按屏幕比例适配，车机性能不足时会降低分辨率。选好后请彻底断开再重连。", theme))
-        content.addView(space(SETTINGS_BLOCK_GAP_DP))
+        content.addView(subtitle("仅限 CarPlay。帧率和画质可分别设置，彻底断开后重连生效。", theme))
+        content.addView(space(blockGap))
+        content.addView(frameRateRow(theme))
+        content.addView(space(blockGap))
+        content.addView(subtitle("60 帧需要手机和车机支持。出现卡顿或发热时，请切回 30 帧。", theme))
+        content.addView(space(blockGap))
         CarPlayQuality.entries.forEach { option ->
             val chosen = option == selected
             content.addView(card(if (chosen) "已选 · ${option.title}" else option.title,
@@ -274,6 +369,14 @@ class SettingsActivity : Activity() {
 
     private companion object {
         private const val SETTINGS_BLOCK_GAP_DP = 12
+        private const val QUALITY_GAP_DP = 8
+        private const val QUALITY_CARD_INSET_DP = 8
+        private const val COMPACT_HEIGHT_DP = 300
+        private const val SHORT_HEIGHT_DP = 170
+        private const val COMPACT_BLOCK_GAP_DP = 4
+        private const val COMPACT_CARD_INSET_DP = 6
+        private const val COMPACT_DESCRIPTION_GAP_DP = 2
+        private const val MIN_CARD_HEIGHT_DP = 48
         private const val PREFS = "carmore_settings"
         private const val KEY_STARTUP = "startup_mode"
     }
