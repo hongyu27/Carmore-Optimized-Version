@@ -1394,8 +1394,9 @@ class EngineHostActivity : Activity() {
     private fun forwardTouch(event: MotionEvent) {
         val session = controller ?: return
         if (state != State.CONNECTED || videoSurface == null || backgroundHold || destroyRequested) return
-        val contacts = viewport.contacts(event) ?: return
-        runCatching { session.sendTouch(contacts) }
+        viewport.dispatch(event) { contacts ->
+            runCatching { session.sendTouch(contacts) }
+        }
     }
 
     private fun elapsedSinceConnect(): Long =

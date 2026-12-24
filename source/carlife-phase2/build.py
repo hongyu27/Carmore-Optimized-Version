@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build 123, 123 T2 or V1.3 from the signed 116 shell and a pinned engine."""
+"""Build 123, 123 T2, V1.3 or the local U011 revision from the signed 116 shell and a pinned engine."""
 import argparse
 import collections
 import hashlib
@@ -25,6 +25,7 @@ MAIN = 'e8219a41744ccae3adf75f19f3cc54b5e917cdb574fffe59d55d3a83ea9e0897'
 ENGINE = 'ab816e1bd2667e16e40a2e5a852f86bcf9259663c14f2fdd08358ac445a840a9'
 DEV_ENGINE = '73dc763cbe825f0a0e28a3c5ca3fbeb8caed54abdd05b901beaeec69066c17c2'
 V13_ENGINE = 'e7914817d0de99e2b95a1e7e1652b53dd03990352ad2f65b347477adbb279dec'
+U011_ENGINE = '5c48c558a9646fad3c037cf9fcdf540ef98ff32110d3a15f68446a718f92be1f'
 R18 = 'f2a67a4ef1298302c6a080773b66739b10291be2d949b7698c987af0a5f1a535'
 NS = 'com/carmore/carlife/'
 MODULES = ('audio', 'touch', 'render', 'route', 'usb_io', 'usb118', 'version118',
@@ -39,10 +40,15 @@ DEV_HELPERS = {'WirelessExit', 'WirelessPrompt', 'HomeLayout', 'ConnectLayout', 
                'CarLifeProfiles', 'PictureLayout', 'PictureGesture', 'DecodedOutput', 'AudioRetirement',
                'TouchTiming', 'MusicWrite'}
 V13_MODULES = ('version124', 'wireless_v13')
+# U011 retains the 124 manifest and helpers. Never mix in local code on --v13.
+U011_MODULES = {'input_u011': {'qb2.smali','pb2.smali'},
+                'decoder_u011': {'b70.smali','a70.smali','k.smali'}}
 V13_HELPERS = {'UsbCycle', 'UsbExit', 'WirelessExit', 'WirelessPrompt'}
 
 
-def engine_hash(development=False, v13=False):
+def engine_hash(development=False, v13=False, u011=False):
+    if u011:
+        return U011_ENGINE
     return V13_ENGINE if v13 else DEV_ENGINE if development else ENGINE
 
 
@@ -124,7 +130,8 @@ def manifest(original, development=False, v13=False):
     return version124.manifest(result) if v13 else bytes(result)
 
 
-def verify_apk(base, file, main_sha, signed=False, development=False, v13=False):
+def verify_apk(base, file, main_sha, signed=False, development=False, v13=False, u011=False):
+    v13 = v13 or u011
     check(digest(base.read_bytes())==BASE,'Use the official signed 116')
     if signed:
         verify_signer(file)
@@ -136,7 +143,7 @@ def verify_apk(base, file, main_sha, signed=False, development=False, v13=False)
         check(changes=={'classes.dex','classes3.dex','AndroidManifest.xml'},'Unexpected changes '+repr(changes))
         check(new.read('AndroidManifest.xml')==manifest(old.read('AndroidManifest.xml'), development, v13),
               'Unexpected manifest or permissions')
-        check(digest(new.read('classes3.dex'))==engine_hash(development, v13),'Incorrect entry engine')
+        check(digest(new.read('classes3.dex'))==engine_hash(development, v13, u011),'Incorrect entry engine')
         primary=new.read('classes.dex')
         check(digest(primary)==main_sha,'Incorrect main DEX')
         verify_version(primary, v13)
@@ -221,7 +228,8 @@ def helpers(tmp, cp, development=False, v13=False):
 
 def build(args):
     base=args.base
-    development=args.development or args.v13
+    v13 = args.v13 or args.u011
+    development=args.development or v13
     check(digest(base.read_bytes())==BASE,'Original 116 fingerprint mismatch')
     verify_signer(base)
     check(not args.output.exists(),'Use a fresh output path')
@@ -229,7 +237,7 @@ def build(args):
     with tempfile.TemporaryDirectory(dir=args.output.parent) as folder:
         tmp=Path(folder)
         with ZipFile(base) as z:
-            checked_manifest=manifest(z.read('AndroidManifest.xml'), development, args.v13)
+            checked_manifest=manifest(z.read('AndroidManifest.xml'), development, v13)
             print('Checked manifest SHA-256:', digest(checked_manifest))
             main=z.read('classes.dex')
             secondary=set(descriptors(z.read('classes2.dex')))
@@ -238,7 +246,7 @@ def build(args):
         else:
             with ZipFile(args.engine) as engine:
                 entry=engine.read('classes3.dex' if 'classes3.dex' in engine.namelist() else 'classes.dex')
-        expected_engine=engine_hash(development, args.v13)
+        expected_engine=engine_hash(development, v13, args.u011)
         check(digest(main)==MAIN and digest(entry)==expected_engine,'Wrong official 116 or engine fingerprint')
         (tmp/'orig.dex').write_bytes(main)
         (tmp/'entry.dex').write_bytes(entry)
@@ -247,7 +255,9 @@ def build(args):
         original=inventory(root)
         check(len(original)==4528,'Incomplete disassembly')
         changed=set()
-        modules = MODULES + (DEVELOPMENT if development else ()) + (V13_MODULES if args.v13 else ())
+        modules = MODULES + (DEVELOPMENT if development else ()) + (V13_MODULES if v13 else ())
+        if args.u011:
+            modules += tuple(U011_MODULES)
         for name in modules:
             before=inventory(root)
             patch=importlib.import_module(name)
@@ -256,10 +266,12 @@ def build(args):
             verify={k for k in before if before[k]!=after.get(k)}
             check(targets==verify and targets and before.keys()==after.keys(),name+' target mismatch')
             print(name,sorted(targets),flush=True)
+            if name in U011_MODULES:
+                check(targets==U011_MODULES[name],name+' unexpected U011 targets')
             changed.update(targets)
-        expected=expected_targets(development, args.v13)
+        expected=expected_targets(development, v13)
         check(changed==expected, 'Review changed classes: '+repr(changed^expected))
-        generated,additions=helpers(tmp,cp,development,args.v13)
+        generated,additions=helpers(tmp,cp,development,v13)
         check(not (original.keys() & additions.keys()),'Helper name collision')
         shutil.copytree(generated,root,dirs_exist_ok=True)
         out=tmp/'classes.dex'
@@ -276,21 +288,28 @@ def build(args):
         check(all(actual[n]==h for n,h in additions.items()),'Changed helper after assembly')
         run(sys.executable,'-B',HERE/'tests/Release118Test.py',tmp/'readback')
         run(sys.executable,'-B',HERE/'tests/Usb119Test.py',tmp/'readback')
-        run(sys.executable,'-B',HERE/'tests/Phone119Test.py',tmp/'readback',*(['--v13'] if args.v13 else []))
+        run(sys.executable,'-B',HERE/'tests/Phone119Test.py',tmp/'readback',*(['--v13'] if v13 else []))
         run(sys.executable,'-B',HERE/'tests/Link120Test.py',tmp/'readback')
         run(sys.executable,'-B',HERE/'tests/Wired120Test.py',tmp/'readback')
         for test in ('Pause121Test', 'Enum121Test', 'Video121Test', 'Gesture121Test',
                      'Stage122Test', 'Route122Test', 'Prompt122Test',
                      'Bridge123Test', 'Codec123Test', 'Move123Test',
                      'Repair123Test', 'Deadline123Test', 'Health123Test'):
-            run(sys.executable,'-B',HERE/('tests/'+test+'.py'),tmp/'readback')
+            run(sys.executable,'-B',HERE/('tests/'+test+'.py'),tmp/'readback',
+                *(['--u011'] if args.u011 and test=='Video121Test' else []))
         print('Unchanged original classes after re-disassembly:',len(original)-len(diff))
         if development:
             for test in ('PhoneExitTest', 'WirelessReconnectTest', 'HomeLayoutTest',
                          'ConnectLayoutTest', 'SettingsLayoutTest', 'ProjectionTest', 'CleanupT2Test',
-                         'WiredExitTest', 'DecoderT2Test'):
+                         'WiredExitTest'):
+                run(sys.executable,'-B',HERE/('tests/'+test+'.py'),tmp/'readback',
+                    *(['--u011'] if args.u011 and test=='ProjectionTest' else []))
+            run(sys.executable,'-B',HERE/'tests/DecoderT2Test.py',tmp/'readback',
+                *(['--u011'] if args.u011 else []))
+        if args.u011:
+            for test in ('InputU011Test','DisplayU011Test'):
                 run(sys.executable,'-B',HERE/('tests/'+test+'.py'),tmp/'readback')
-        if args.v13:
+        if v13:
             run(sys.executable,'-B',HERE/'tests/WirelessV13Test.py',tmp/'readback')
         if args.dex_only:
             check(args.output.suffix == '.dex', 'Expected a .dex output path')
@@ -309,7 +328,7 @@ def build(args):
                 dest.writestr(info,data)
         aligned=tmp/'aligned.apk'
         run('zipalign','-P','16','4',raw,aligned)
-        verify_apk(base,aligned,digest(out.read_bytes()),development=development,v13=args.v13)
+        verify_apk(base,aligned,digest(out.read_bytes()),development=development,v13=v13,u011=args.u011)
         aligned.rename(args.output)
 
 
@@ -322,6 +341,7 @@ if __name__=='__main__':
     mode=parser.add_mutually_exclusive_group()
     mode.add_argument('--development',action='store_true',help='Reproduce the 123 T2 development build')
     mode.add_argument('--v13',action='store_true',help='Build V1.3 (124) with the V1.3 engine')
+    mode.add_argument('--u011',action='store_true',help='Local U011 projection checks with pinned U011 engine (124)')
     parser.add_argument('--dex-only',action='store_true',help='Verify the primary DEX without creating an APK')
     args=parser.parse_args()
     if not __debug__:

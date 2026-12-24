@@ -1151,6 +1151,10 @@ private class VideoDecoder(
     private var failureReports = 0
     private val referenceChain = VideoReferenceChain()
     private val backlogRecovery = VideoBacklogRecovery()
+    private val outputPoll = if (streamType == MAIN_SCREEN_TYPE && statsLabel == null &&
+        !dedicatedOutputThread && pacingDelay == null
+    ) VideoOutputPoll() else null
+    private var workerOutputInfo: MediaCodec.BufferInfo? = null
     private var lastKeyFrameRequestNs = 0L
     // The main screen keeps the historical log format; other screens are labelled.
     private val stats = VideoStats(statsLabel ?: if (streamType == MAIN_SCREEN_TYPE) "" else " stream=$streamType")
@@ -1242,7 +1246,7 @@ private class VideoDecoder(
     private fun run() {
         try {
             while (running) {
-                val job = queue.poll(5)
+                val job = queue.poll(outputPoll?.nextWaitMillis() ?: 5L)
                 outputFailure?.let { failure ->
                     outputFailure = null
                     onJobFailure("output", failure)
@@ -1667,7 +1671,8 @@ private class VideoDecoder(
             }
         }
         releaseDecoder()
-        queue.discardCurrentChain()
+        // Pictures after this surface change belong to the new display. Ignore dependent
+        // frames until its first IDR, which may be the only picture on a static screen.
         referenceChain.reset()
         lastConfig?.let(::configureDecoder)
     }
@@ -1736,13 +1741,14 @@ private class VideoDecoder(
                 queuedSlot = (queuedSlot + 1) % queuedPresentationUs.size
             }
             codec.queueInputBuffer(index, 0, annexB.size, presentationUs, 0)
+            outputPoll?.submitted()
             stats.onSubmitted()
             referenceChain.onQueued()
         } else {
             recover("video frame exceeded codec input capacity")
             return
         }
-        if (outputThread == null) drainOutput(codec)
+        // The worker drains immediately after this job, before polling the queue.
     }
 
     private fun recover(reason: String, discardChain: Boolean = true) {
@@ -1767,7 +1773,7 @@ private class VideoDecoder(
         queuedPresentationUs.indices.firstOrNull { queuedPresentationUs[it] == presentationUs } ?: -1
 
     private fun drainOutput(codec: MediaCodec) {
-        val info = MediaCodec.BufferInfo()
+        val info = workerOutputInfo ?: MediaCodec.BufferInfo().also { workerOutputInfo = it }
         while (running) {
             if (!handleOutput(codec, codec.dequeueOutputBuffer(info, 0), info)) return
         }
@@ -1779,6 +1785,7 @@ private class VideoDecoder(
             index == MediaCodec.INFO_TRY_AGAIN_LATER -> return false
             index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> logOutputFormat(codec.outputFormat)
             index >= 0 -> {
+                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) outputPoll?.output()
                 val render = outputSurface != null
                 // Parked output goes to the offscreen consumer: it keeps the codec's state, but it is
                 // not shown, so it is neither paced nor counted.
@@ -1855,6 +1862,7 @@ private class VideoDecoder(
     // Worker only; [outputLock] orders it against the output thread.
     private fun releaseDecoder() {
         backlogRecovery.reset()
+        outputPoll?.reset()
         val codec: MediaCodec?
         synchronized(outputLock) {
             codec = decoder

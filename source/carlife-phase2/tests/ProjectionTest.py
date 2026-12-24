@@ -4,6 +4,9 @@ import sys
 import unittest
 
 ROOT = Path(sys.argv.pop(1))
+U011 = '--u011' in sys.argv
+if U011:
+    sys.argv.remove('--u011')
 ACT = 'com/baidu/carlifevehicle/CarlifeActivity'
 NS = 'com/carmore/carlife/'
 
@@ -91,7 +94,13 @@ class ProjectionTest(unittest.TestCase):
         for drain in ("o","l"):
             body = method("b70",drain)
             self.assertEqual(1, body.count("DecodedOutput;->changed("))
-            self.assertEqual(1, body.count("->releaseOutputBuffer("))
+            if U011 and drain=="o":
+                # Stale result is returned without rendering or first-frame accounting.
+                self.assertEqual(2,body.count("->releaseOutputBuffer("))
+                order(body,"Lk;->cmCurrent()Z","->releaseOutputBuffer(","return-void",
+                      "FirstFrame;->before(","->releaseOutputBuffer(","FirstFrame;->after(")
+            else:
+                self.assertEqual(1,body.count("->releaseOutputBuffer("))
             self.assertIn("-0x2",body)
         order(method(ACT,"cmCurrent"), "->P1:", "->j1:", "->isFinishing(", "->isDestroyed(",
               "->e1:", "->g1:", "->isValid(", "Lr00;->i:", "Lb70;->J:", "Lb70;->c:", "Lb70;->b:")

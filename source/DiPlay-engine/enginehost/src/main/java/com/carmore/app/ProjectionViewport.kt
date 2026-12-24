@@ -48,6 +48,13 @@ internal class ProjectionViewport {
         return pressed
     }
 
+    inline fun dispatch(event: MotionEvent, send: (List<AirPlayContact>) -> Unit) {
+        // Android may deliver a fresh DOWN without the previous UP/CANCEL. Release
+        // first, even when the new finger starts in a black bar or reuses the same id.
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && release()) send(emptyList())
+        contacts(event)?.let(send)
+    }
+
     /** A finger that started outside stays ignored. An accepted one can lift outside. */
     fun contacts(event: MotionEvent): List<AirPlayContact>? {
         val rect = content ?: return null

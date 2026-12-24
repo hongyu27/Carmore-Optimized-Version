@@ -5,6 +5,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VideoDecodeQueueTest {
+    @Test fun missingOutputGetsOneEarlyCheckWithoutBusyWaiting() {
+        val poll = VideoOutputPoll()
+        assertEquals(40L, poll.nextWaitMillis())
+        poll.submitted()
+        assertEquals(2L, poll.nextWaitMillis())
+        assertEquals(3L, poll.nextWaitMillis())
+        repeat(30) { assertEquals(5L, poll.nextWaitMillis()) }
+        poll.output()
+        assertEquals(40L, poll.nextWaitMillis())
+    }
+
+    @Test fun olderOutputCannotPutTheLastOutstandingPictureToSleep() {
+        val poll = VideoOutputPoll()
+        poll.submitted()
+        poll.submitted()
+        poll.output()
+        assertEquals(2L, poll.nextWaitMillis())
+        poll.output()
+        assertEquals(40L, poll.nextWaitMillis())
+        poll.submitted()
+        poll.reset()
+        assertEquals(40L, poll.nextWaitMillis())
+        poll.output() // A surplus output must not leave a negative count.
+        poll.submitted()
+        assertEquals(2L, poll.nextWaitMillis())
+    }
+
     @Test fun lostReferenceChainWaitsForSuccessfullyQueuedKeyframe() {
         val chain = VideoReferenceChain()
         val predicted = byteArrayOf(0, 0, 0, 1, 0x41, 1)

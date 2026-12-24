@@ -1,8 +1,10 @@
 # CarMore V1.3（124）合包工具
 
-[构建与验证](../../docs/V1.3/BUILD.md) · [测试](../../docs/V1.3/CarMore-124-Test.md) · [项目清单](../../docs/V1.3/CarMore-124-Optimizations.md)
+[构建与验证](../../docs/V1.3/BUILD.md) · [测试](../../docs/V1.3/CarMore-U011-Test.md) · [项目清单](../../docs/V1.2-R9/CarMore-116-CarLife-Tracker.md)
 
-- 发布时执行 `python3 -B build.py --v13 "$BASE" "$ENTRY" tools out/CarMore-124.unsigned`。始终使用原签 116 作为 BASE，ENTRY 是本版引擎。不要把调试版或上一版引擎用作 V1.3 输入。
+**当前分支 U011**　[双投屏优化和离线检查](../../docs/V1.3/CarMore-U011.md) · [停车复测](../../docs/V1.3/CarMore-U011-Test.md)。当前源码编译出的引擎只配 `--u011`。它在 V1.3 完成后单独加载 `input_u011.py` 和 `decoder_u011.py`，原类改动限于 qb2、pb2、a70、b70、k。发布包中尚无这些改动。以下保留原版复建说明。
+
+- 原版 v1.3 标签下复建时执行 `python3 -B build.py --v13 "$BASE" "$ENTRY" tools out/CarMore-124.unsigned`。始终使用原签 116 作为 BASE，ENTRY 是本版引擎。不要把调试版或上一版引擎用作 V1.3 输入。
 - V1.3 在 123 和 T2 脚本之后加载 version124.py、wireless_v13.py，替换 java-v13 中的四个同名类。三份 targets 文件列出允许修改的原类。每次合包后反解主 DEX 校验内容。
 - 不带版本选项时使用 123 正式引擎，`--development` 对应 123 T2 双投屏引擎。这两条路径只用于核对历史版本。
 - 执行 `bash test.sh` 检查主机逻辑。准备对应的本地 Robolectric 测试依赖后，设置 DISPLAY_APK 为本版签名 APK 的绝对路径，执行 `bash test-display.sh` 检查签名清单和资源以及当前界面逻辑。

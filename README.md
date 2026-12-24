@@ -11,15 +11,19 @@
 </p>
 
 <p align="center">
-  <strong>V1.3（124）</strong>　·　建议车机使用安卓 7.0 及以上系统　·　免费使用
+  <strong>V1.3（124）· U011 开发分支</strong>　·　建议车机使用安卓 7.0 及以上系统　·　免费使用
 </p>
 
 <p align="center">
-  <a href="https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.3/CarMore-V1.3-Release.apk"><strong>下载车机安装包 APK</strong></a>　·
+  <a href="https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.3/CarMore-V1.3-Release.apk"><strong>下载正式版 APK（不含 U011）</strong></a>　·
   <a href="https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.3">版本更新</a>　·
   <a href="INSTALL.md">图文教程</a>　·
   <a href="KNOWN_ISSUES.md">排查手册</a>
 </p>
+
+**CarLife 后续开发从这里开始**　`carlife/u011` 包含双投屏触控和画面恢复优化。沿用 124，已完成 R18 测试包签名，实车待测。上方正式版下载和 v1.3 标签保持不变。
+
+[项目交接单](项目交接单.md) · [按分支构建](docs/V1.3/BUILD.md) · [CarLife 源码入口](source/carlife-phase2/) · [U011 改动与校验值](docs/V1.3/CarMore-U011.md) · [六项复测](docs/V1.3/CarMore-U011-Test.md)
 
 [老车机优化](#为老车机做了哪些优化) · [安装与连接](#安装与连接) · [CarLife 手机支持表](#carlife-手机支持表) · [日常使用](#日常使用) · [常见问题](#常见问题排查)
 
@@ -119,13 +123,13 @@ V1.3 已完成电脑端构建、签名和界面检查。以下项目还需实车
 - **CarLife**　从车机和手机分别主动退出，再试留线、换 USB 口、手机重复找车和重开应用，确认没有手动点击就不恢复投屏。
 - **长时间使用**　有线、无线分开连续投屏至少 60 分钟，检查切回前台、触控、断开后的声音和后台稳定性。
 
-[优化清单](docs/V1.3/CarMore-124-Optimizations.md) · [15 项停车测试](docs/V1.3/CarMore-124-Test.md) · [手机填写版](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.3/CarMore-124-Reply.txt) · [如何保存日志](INSTALL.md#遇到问题怎样反馈)
+[分支优化清单](docs/V1.2-R9/CarMore-116-CarLife-Tracker.md) · [15 项停车测试](docs/V1.3/CarMore-124-Test.md) · [手机填写版](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.3/CarMore-124-Reply.txt) · [如何保存日志](INSTALL.md#遇到问题怎样反馈)
 
 ## 项目声明与许可
 
 当前发布版为 [V1.3（124）](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.3)，沿用原包名和 R18 签名。合包使用原签名的 V1.2 R2（116）。
 
-[构建与核验](docs/V1.3/BUILD.md) · [Android 工程](source/DiPlay-engine) · [CarLife 合包工具](source/carlife-phase2) · [源码 ZIP](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.3/CarMore-engine-source-V1.3.zip) · [SHA-256](delivery/V1.3/SHA256SUMS.txt) · [历次更新](CHANGELOG.md) · [历史下载](delivery/README.md)
+[构建与核验](docs/V1.3/BUILD.md) · [Android 工程](source/DiPlay-engine) · [CarLife 合包工具](source/carlife-phase2) · [原正式版源码 ZIP](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.3/CarMore-engine-source-V1.3.zip) · [SHA-256](delivery/V1.3/SHA256SUMS.txt) · [历次更新](CHANGELOG.md) · [历史下载](delivery/README.md)
 
 CarPlay 引擎基于 [DiPlay](https://github.com/shihabal3amri/DiPlay)，引擎及衍生修改沿用 [GPL-3.0](LICENSES/GPL-3.0.txt)。独立编写的文档和工具适用[仓库许可](LICENSE)。原车机外壳和 CarLife SDK 归各自权利人所有，未提供完整原工程。
 

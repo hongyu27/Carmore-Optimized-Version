@@ -32,6 +32,37 @@ internal class VideoReferenceChain {
     fun onQueued() { needsKeyFrame = false }
 }
 
+/**
+ * Single-worker display only. Poll the interruptible job queue, never block in the codec:
+ * new input, surface changes and shutdown can still wake us immediately. Split the first
+ * 5 ms into 2 + 3 ms for one early look. A delayed final frame keeps the normal cadence.
+ */
+internal class VideoOutputPoll {
+    private var pending = 0
+    private var earlyChecks = 0
+
+    fun submitted() {
+        pending++
+        earlyChecks = 2
+    }
+
+    fun output() {
+        if (pending > 0) pending--
+    }
+
+    fun reset() {
+        pending = 0
+        earlyChecks = 0
+    }
+
+    fun nextWaitMillis(): Long {
+        if (pending == 0) return 40L
+        if (earlyChecks == 0) return 5L
+        earlyChecks--
+        return if (earlyChecks == 1) 2L else 3L
+    }
+}
+
 /** Limit latency and memory without ever dropping a reference frame silently. */
 internal class VideoDecodeQueue(
     // Recovery observes sustained backlog; short delayed bursts keep their reference chain.

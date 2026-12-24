@@ -191,6 +191,26 @@ class AndroidMediaSinkCodecDetachTest {
         assertNull("nothing was parked", parkingOf(decoder))
     }
 
+    @Test fun rebuildingAfterSurfaceLossKeepsTheNewSurfacesOnlyCompletePicture() {
+        val a = newSurface()
+        val b = newSurface()
+        val sink = AndroidMediaSink(surface = a, mainVideoFrameRate = 60).also { sinks += it }
+        sink.setSurface(110, a)
+        sink.onVideoConfig(110, avcC)
+        assertTrue(barrier(sink))
+        holdWorkerInCodec(sink)
+        sink.clearSurface(110, a)
+        sink.onVideoFrame(110, idr) // No host. This frame must not be replayed on B.
+        sink.setSurface(110, b)
+        sink.onVideoFrame(110, byteArrayOf(0, 0, 0, 1, 0x41, 1)) // Cannot start a new chain.
+        sink.onVideoFrame(110, idr) // Last picture before the map stops moving.
+        codec.release()
+        assertTrue(barrier(sink))
+        assertEquals(listOf<Surface?>(a, b), codec.configuredSurfaces.toList())
+        assertEquals("one on A, one on B", 2L, sink.liveVideoCounters()?.rendered)
+        assertTrue(uncaught.toString(), uncaught.isEmpty())
+    }
+
     @Test fun aDecoderParkedFirstMovesToTheNewHostsSurfaceWithItsCodec() {
         val a = newSurface()
         val b = newSurface()

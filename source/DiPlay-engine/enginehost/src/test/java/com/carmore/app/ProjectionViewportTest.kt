@@ -78,6 +78,26 @@ class ProjectionViewportTest {
         assertEquals(0.5, touch(ACTION_DOWN, Triple(0, 512f, 384f))!!.single().y, 0.0001)
     }
 
+    @Test fun aNewDownAfterAMissingUpReleasesBeforeReusingThePointerOrIgnoringABar() {
+        fit()
+        val reports = mutableListOf<List<Int>>()
+        fun send(action: Int, x: Float) {
+            val event = MotionEvent.obtain(0L, 0L, action, x, 100f, 0)
+            try {
+                view.dispatch(event) { contacts -> reports.add(contacts.map { it.id }) }
+            } finally {
+                event.recycle()
+            }
+        }
+        send(ACTION_DOWN, 640f)
+        send(ACTION_DOWN, 660f) // an OEM lost UP/CANCEL, pointer 0 is reused
+        send(ACTION_DOWN, 0f) // release the previous press even on a bar
+        send(ACTION_MOVE, 650f)
+        send(ACTION_UP, 650f)
+        assertEquals(listOf(listOf(0), emptyList(), listOf(0), emptyList()), reports)
+        assertFalse(view.release())
+    }
+
     @Test fun blackBarStartCannotSlideInOrRecruitAnotherFinger() {
         fit()
         assertNull(touch(ACTION_DOWN, outside))

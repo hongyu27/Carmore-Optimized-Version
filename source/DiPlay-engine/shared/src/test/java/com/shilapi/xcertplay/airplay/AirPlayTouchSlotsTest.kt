@@ -53,5 +53,27 @@ class AirPlayTouchSlotsTest {
             AirPlayHid.touchReport(listOf(AirPlayContact(1, 300.0, 400.0, true))))
     }
 
+    @Test fun scaledTouchCommandsRemainByteIdenticalToTheStandardCodec() {
+        fun reference(report: ByteArray) = BplistCodec.encode(linkedMapOf(
+            "type" to "hidSendReport",
+            "uuid" to AirPlayHid.TOUCH_HID_UID.toString(16),
+            "hidReport" to report,
+        ))
+
+        repeat(512) { i ->
+            val x = i / 511.0
+            val y = (i % 17) / 16.0
+            val contacts = listOf(c(1, x, y, i % 3 != 0), c(0, 1 - x, 1 - y, i % 4 != 0)).take(i % 3)
+            val scaled = contacts.map { it.copy(x = it.x * 1024, y = it.y * 600) }
+            val report = AirPlayHid.touchReport(contacts, 1024, 600)
+            assertArrayEquals(AirPlayHid.touchReport(scaled), report)
+            val encoded = AirPlayHid.TouchCommand.encode(report)
+            assertArrayEquals(reference(report), encoded)
+            encoded.fill(0) // A writer must never change the template for the next send.
+        }
+        val otherSize = byteArrayOf(1, 2, 3)
+        assertArrayEquals(reference(otherSize), AirPlayHid.TouchCommand.encode(otherSize))
+    }
+
     private fun c(id: Int, x: Double, y: Double, down: Boolean = true) = AirPlayContact(id, x, y, down)
 }

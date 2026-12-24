@@ -5,6 +5,10 @@ import sys
 import unittest
 
 ROOT = Path(sys.argv.pop(1))
+U011 = '--u011' in sys.argv
+if U011:
+    sys.argv.remove('--u011')
+SLICE = 25000 if U011 else 100000
 DEC = (ROOT / 'b70.smali').read_text()
 WORKER = (ROOT / 'a70.smali').read_text()
 OWNER = 'Lb70;->d:La70;'
@@ -27,10 +31,10 @@ class DecoderT2Test(unittest.TestCase):
         # counter, or the early return. Execute jumps as encoded, including old loops.
         lines = code('l')
         i = next(i for i, ln in enumerate(lines) if '->getInputBuffers()' in ln)+2
-        state = {'D':budget, 'g':reset, 'b':100, 'd':1, 'c':1, 'P':0, 'cmOutput':0, 'U':8}
+        state = {'D':budget, 'g':reset, 'b':100, 'd':1, 'c':1, 'cmPausing':0, 'P':0, 'cmOutput':0, 'U':8}
         r = {'v2':0, 'v3':1}
         calls = spent = drains = 0
-        for _ in range(1000):
+        for _ in range(2000):
             ln = lines[i]
             i += 1
             op, _, arg = ln.partition(' ')
@@ -67,7 +71,7 @@ class DecoderT2Test(unittest.TestCase):
                     result = 7 if calls == ready else -1
                     if cancel:
                         state.update({'stop':{'c':0}, 'clear':{'d':0}, 'replace':{'d':9},
-                                      'init':{'P':1}}[cancel])
+                                      'init':{'P':1}, 'pause':{'cmPausing':1}}[cancel])
                 elif '->currentThread(' in ln:
                     result = 1
                 elif '->dequeueOutputBuffer(' in ln:
@@ -90,19 +94,30 @@ class DecoderT2Test(unittest.TestCase):
         for budget in (600000,1000000):
             for reset in (True,False):
                 self.assertEqual(('timeout',budget,int(reset)),self.wait(budget,reset))
-                self.assertEqual(('acquired',100000,0),self.wait(budget,reset,ready=1))
-                for attempt in range(2,budget//100000+1):
+                self.assertEqual(('acquired',SLICE,0),self.wait(budget,reset,ready=1))
+                for attempt in range(2,budget//SLICE+1):
                     result = self.wait(budget,reset,ready=attempt)
-                    self.assertEqual(('acquired',attempt*100000),result[:2])
+                    self.assertEqual(('acquired',attempt*SLICE),result[:2])
                     self.assertLessEqual(result[2],int(reset))
 
     def test_cancel_on_worker_or_session_change_without_reset(self):
         for cause in ('clear','stop','replace','init'):
             for reset in (True,False):
-                self.assertEqual(('cancelled',100000,0),self.wait(1000000,reset,cancel=cause))
+                self.assertEqual(('cancelled',SLICE,0),self.wait(1000000,reset,cancel=cause))
+
+    if U011:
+        def test_pause_cancels_blocked_input_only_on_a_miss(self):
+            for reset in (False, True):
+                self.assertEqual(('cancelled',25000,0), self.wait(600000,reset,cancel='pause'))
+                self.assertEqual(('acquired',25000,0), self.wait(600000,reset,cancel='pause',ready=1))
+            request = body('p')
+            self.assertIn('.field public volatile cmPausing:Z',WORKER)
+            self.assertLess(request.index('La70;->cmPausing:Z'),request.index('monitor-enter'))
+            self.assertLess(request.index('monitor-enter'),request.rindex('La70;->cmPausing:Z'))
+            self.assertLess(request.rindex('La70;->cmPausing:Z'),request.index('La70;->b()'))
 
     def test_alternate_format_and_original_release_still_work(self):
-        self.assertEqual(('acquired',600000,1),self.wait(600000,True,ready=6,output=-2))
+        self.assertEqual(('acquired',600000,1),self.wait(600000,True,ready=600000//SLICE,output=-2))
         frames = body('l')
         self.assertEqual(frames.count('->queueInputBuffer('),2)
         self.assertEqual(frames.count('->releaseOutputBuffer('),1)

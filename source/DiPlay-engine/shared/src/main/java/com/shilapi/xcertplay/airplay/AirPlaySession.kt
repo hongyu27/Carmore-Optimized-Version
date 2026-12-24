@@ -397,11 +397,14 @@ class AirPlaySession(
     internal fun setVideoPlaybackAllowed(allowed: Boolean): VideoPlaybackDelivery =
         videoPlaybackAvailability.setDesired(allowed)
 
-    private fun sendCommandLocked(command: Map<String, Any?>, extraHeaders: String = ""): Boolean {
+    private fun sendCommandLocked(command: Map<String, Any?>, extraHeaders: String = ""): Boolean =
+        writeCommandLocked(command["type"], extraHeaders) { BplistCodec.encode(command) }
+
+    private inline fun writeCommandLocked(type: Any?, extraHeaders: String, encode: () -> ByteArray): Boolean {
         val socket = eventSocket ?: return false
         val cipher = eventCipher ?: return false
         eventCseq++
-        val body = BplistCodec.encode(command)
+        val body = encode()
         val head = "POST /command RTSP/1.0\r\n" + extraHeaders +
             "Content-Type: $PLIST_CONTENT_TYPE\r\n" +
             "Content-Length: ${body.size}\r\n" +
@@ -414,7 +417,7 @@ class AirPlaySession(
             output.flush()
             true
         } catch (error: Exception) {
-            Log.w(TAG, "airplay event command failed type=${command["type"]}", error)
+            Log.w(TAG, "airplay event command failed type=$type", error)
             close()
             false
         }
@@ -422,20 +425,14 @@ class AirPlaySession(
 
     /** [contacts] carry Android pointer ids; an empty list releases every finger. */
     fun sendTouch(contacts: List<AirPlayContact>): Boolean {
-        val scaled = touchSlots.assign(contacts).map {
-            it.copy(x = it.x * config.main.widthPixels, y = it.y * config.main.heightPixels)
-        }
-        val report = AirPlayHid.touchReport(scaled)
+        val slots = touchSlots.assign(contacts)
+        val report = AirPlayHid.touchReport(slots, config.main.widthPixels, config.main.heightPixels)
         val sendStartNs = System.nanoTime()
-        val sent = sendHidReport(AirPlayHid.TOUCH_HID_UID, report)
+        val body = AirPlayHid.TouchCommand.encode(report)
+        val sent = synchronized(eventWriteLock) { writeCommandLocked("hidSendReport", "") { body } }
         if (sent) com.shilapi.xcertplay.media.TouchLatencyProbe.onTouchSent(sendStartNs, System.nanoTime() - sendStartNs)
         if (sent && firstTouchSendLogged.compareAndSet(false, true)) {
-            val first = scaled.firstOrNull()
-            Log.i(
-                TAG,
-                "airplay touch report sent contacts=${scaled.size} first=" +
-                    "(${first?.x},${first?.y},down=${first?.down}) report=${report.toHexString()}",
-            )
+            Log.i(TAG, "airplay touch report sent contacts=${slots.size}")
         } else if (!sent && touchSendFailureLogged.compareAndSet(false, true)) {
             Log.w(TAG, "airplay touch dropped: event channel is not ready")
         }

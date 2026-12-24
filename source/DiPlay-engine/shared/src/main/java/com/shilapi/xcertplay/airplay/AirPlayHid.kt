@@ -41,17 +41,47 @@ object AirPlayHid {
         hidDeviceEntry(TELEPHONY_HID_UID, "xcertplay Telephony", telephonyDescriptor, displayUuid)
 
     /** Each contact goes in the slot named by its id; a slot with none is reported up. */
-    fun touchReport(contacts: List<AirPlayContact>): ByteArray {
+    fun touchReport(contacts: List<AirPlayContact>): ByteArray = touchReport(contacts, 1, 1)
+
+    internal fun touchReport(contacts: List<AirPlayContact>, width: Int, height: Int): ByteArray {
         val report = ByteArray(BYTES_PER_FINGER * TOUCH_CONTACTS)
         for (slot in 0 until TOUCH_CONTACTS) {
             val offset = slot * BYTES_PER_FINGER
             report[offset] = slot.toByte()
             val contact = contacts.firstOrNull { it.id == slot } ?: continue
             report[offset + 1] = if (contact.down) 0x01 else 0x00
-            writeU16Le(report, offset + 2, Math.round(contact.x.coerceAtLeast(0.0)).toInt())
-            writeU16Le(report, offset + 4, Math.round(contact.y.coerceAtLeast(0.0)).toInt())
+            writeU16Le(report, offset + 2, Math.round((contact.x * width).coerceAtLeast(0.0)).toInt())
+            writeU16Le(report, offset + 4, Math.round((contact.y * height).coerceAtLeast(0.0)).toInt())
         }
         return report
+    }
+
+    /** The binary plist for a touch only varies in its fixed-length HID data. */
+    internal object TouchCommand {
+        private const val SIZE = BYTES_PER_FINGER * TOUCH_CONTACTS
+        private val template = encodeFull(ByteArray(SIZE))
+        private val offset = locateReport()
+
+        private fun encodeFull(report: ByteArray) = BplistCodec.encode(
+            linkedMapOf("type" to "hidSendReport", "uuid" to TOUCH_HID_UID.toString(16), "hidReport" to report),
+        )
+
+        // Derive and verify the data span once. Fall back to the normal codec if its layout changes.
+        private fun locateReport(): Int {
+            val marker = ByteArray(SIZE) { (it + 1).toByte() }
+            val sample = encodeFull(marker)
+            if (sample.size != template.size) return -1
+            val start = template.indices.firstOrNull { template[it] != sample[it] } ?: return -1
+            if (start + SIZE > template.size) return -1
+            val check = template.copyOf()
+            marker.copyInto(check, start)
+            return if (check.contentEquals(sample)) start else -1
+        }
+
+        fun encode(report: ByteArray): ByteArray {
+            if (offset < 0 || report.size != SIZE) return encodeFull(report)
+            return template.copyOf().also { report.copyInto(it, offset) }
+        }
     }
 
     fun knobReport(state: AirPlayKnobState): ByteArray {

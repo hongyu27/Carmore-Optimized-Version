@@ -4,6 +4,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(sys.argv.pop(1))
+U011 = '--u011' in sys.argv
+if U011:
+    sys.argv.remove('--u011')
 ACT = 'com/baidu/carlifevehicle/CarlifeActivity'
 HEALTH = 'Lcom/carmore/carlife/VideoHealth;->'
 
@@ -36,12 +39,14 @@ class Readback(unittest.TestCase):
                      'invoke-direct {p0, v0, v2}, Lb70;->cmVideoSample(', 'Lb70;->t()V')
 
     def test_output(self):
-        for sig, field in [('l(I[B)V','U'),('o(Landroid/media/MediaCodec;I)V','V')]:
+        display = ('o(Landroid/media/MediaCodec;ILk;)V','Lk;->cmInfo:',2) if U011 else (
+            'o(Landroid/media/MediaCodec;I)V','Lb70;->V:',1)
+        for sig, field, releases in [('l(I[B)V','Lb70;->U:',1),display]:
             body=method(sig)
-            self.assertEqual(1,body.count('->releaseOutputBuffer(IZ)V'))
+            self.assertEqual(releases,body.count('->releaseOutputBuffer(IZ)V'))
             self.assertEqual(1,body.count(HEALTH+'released('))
             self.ordered(body, 'FirstFrame;->before(', '->releaseOutputBuffer(IZ)V',
-                         'FirstFrame;->after(', 'Lb70;->'+field+':',
+                         'FirstFrame;->after(', field,
                          'MediaCodec$BufferInfo;->flags:I', HEALTH+'released(Ljava/lang/Object;ZI)V')
 
     def test_only_diagnostic(self):

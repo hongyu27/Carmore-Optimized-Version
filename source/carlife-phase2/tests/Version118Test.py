@@ -101,7 +101,14 @@ class VersionTest(unittest.TestCase):
             version124.patch(self.root)
 
     def test_build_modes_are_independent(self):
-        self.assertEqual(len({build.engine_hash(), build.engine_hash(True), build.engine_hash(v13=True)}), 3)
+        hashes = {build.engine_hash(), build.engine_hash(True), build.engine_hash(v13=True),
+                  build.engine_hash(u011=True)}
+        self.assertEqual(len(hashes),4)
+        for fingerprint in hashes:
+            self.assertRegex(fingerprint, '^[a-f0-9]{64}$')
+        self.assertEqual(build.engine_hash(v13=True, u011=True), build.U011_ENGINE)
+        self.assertTrue(set(build.U011_MODULES).isdisjoint(
+            build.MODULES + build.DEVELOPMENT + build.V13_MODULES))
         for development in (False, True):
             self.assertFalse(any(f.parent.name == 'java-v13' for f in build.helper_sources(development)))
         sources = build.helper_sources(v13=True)
