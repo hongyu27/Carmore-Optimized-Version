@@ -1,0 +1,14 @@
+package android.net;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+public class ConnectivityManager {
+    public final Map<Network, LinkProperties> networks = new LinkedHashMap<>();
+    public int dropAfter=-1;
+    public Network[] getAllNetworks() {
+        if (dropAfter==0) networks.clear();
+        if (dropAfter>=0) dropAfter--;
+        return networks.keySet().toArray(new Network[0]); }
+    public LinkProperties getLinkProperties(Network n) { return networks.get(n); }
+}

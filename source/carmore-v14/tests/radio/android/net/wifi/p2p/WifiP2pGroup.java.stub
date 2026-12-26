@@ -1,0 +1,18 @@
+package android.net.wifi.p2p;
+
+import java.util.ArrayList;
+import java.util.Collection;
+
+public class WifiP2pGroup {
+    public boolean go = true;
+    public String iface = "p2p-test", ssid = "DIRECT-test";
+    public final WifiP2pDevice owner = new WifiP2pDevice("group owner");
+    public final ArrayList<WifiP2pDevice> members = new ArrayList<>();
+
+    public boolean isGroupOwner() { return go; }
+    public String getInterface() { return iface; }
+    public String getNetworkName() { return ssid; }
+    public int getFrequency() { return 5180; }
+    public WifiP2pDevice getOwner() { return owner; }
+    public Collection<WifiP2pDevice> getClientList() { return members; }
+}

@@ -1,0 +1,10 @@
+package android.net;
+
+import java.net.InetAddress;
+
+public class LinkAddress {
+    private final InetAddress ip;
+
+    public LinkAddress(InetAddress ip) { this.ip = ip; }
+    public InetAddress getAddress() { return ip; }
+}

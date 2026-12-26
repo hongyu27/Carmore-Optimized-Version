@@ -1,0 +1,16 @@
+package android.net;
+
+import java.io.IOException;
+import java.net.Socket;
+
+public class Network {
+    public Socket bound;
+    public boolean fail, denied;
+
+    public void bindSocket(Socket socket) throws IOException {
+        if (socket.isConnected() || socket.isBound()) throw new AssertionError("Late Network.bindSocket");
+        if (denied) throw new SecurityException("PRIVATE_NETWORK");
+        if (fail) throw new IOException("Network gone");
+        bound = socket;
+    }
+}

@@ -1,0 +1,7 @@
+package android.content.pm;
+
+public class PackageManager {
+    public static final int PERMISSION_GRANTED = 0;
+    public static final String FEATURE_WIFI_DIRECT = "wifi.direct";
+    public boolean hasSystemFeature(String feature) { return FEATURE_WIFI_DIRECT.equals(feature); }
+}

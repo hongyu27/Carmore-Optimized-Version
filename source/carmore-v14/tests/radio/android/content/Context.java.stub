@@ -1,0 +1,60 @@
+package android.content;
+
+import android.content.pm.PackageManager;
+import android.location.LocationManager;
+import android.net.ConnectivityManager;
+import android.net.wifi.WifiManager;
+import android.net.wifi.p2p.WifiP2pManager;
+
+public class Context {
+    public static final String LOCATION_SERVICE = "location";
+    public static final String WIFI_SERVICE = "wifi";
+    public static final String WIFI_P2P_SERVICE = "p2p";
+    public static final String CONNECTIVITY_SERVICE = "connectivity";
+    public final WifiP2pManager p2p = new WifiP2pManager();
+    public final ConnectivityManager connectivity = new ConnectivityManager();
+    public final LocationManager location = new LocationManager();
+    public final WifiManager wifi = new WifiManager();
+    public int targetSdkVersion = 28;
+    public boolean permission = true;
+    public BroadcastReceiver receiver;
+    private IntentFilter filter;
+
+    public Context getApplicationContext() { return this; }
+    public Context getApplicationInfo() { return this; }
+    public PackageManager getPackageManager() { return new PackageManager(); }
+    public Object getSystemService(String key) {
+        switch (key) {
+            case WIFI_P2P_SERVICE: return p2p;
+            case WIFI_SERVICE: return wifi;
+            case LOCATION_SERVICE: return location;
+            case CONNECTIVITY_SERVICE: return connectivity;
+            default: throw new AssertionError("Unexpected service " + key);
+        }
+    }
+
+    public int checkSelfPermission(String name) { return permission ? 0 : -1; }
+    public Object getContentResolver() { return this; }
+
+    public void registerReceiver(BroadcastReceiver receiver, IntentFilter filter) {
+        if (this.receiver != null) throw new AssertionError("Double registration");
+        this.receiver = receiver;
+        this.filter = filter;
+    }
+
+    public void unregisterReceiver(BroadcastReceiver receiver) {
+        if (this.receiver != receiver) throw new AssertionError("Stale receiver");
+        this.receiver = null;
+    }
+
+    public void emit(String action) {
+        emit(action, 0);
+    }
+
+    public void emit(String action, int state) {
+        if (receiver == null || !filter.hasAction(action)) throw new AssertionError(action);
+        Intent i = new Intent(action, p2p.device);
+        i.discoveryState = state;
+        receiver.onReceive(this, i);
+    }
+}

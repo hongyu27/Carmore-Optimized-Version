@@ -1,0 +1,7 @@
+package android.system;
+public final class OsConstants {
+    public static String errnoName(int errno) {
+        switch(errno) { case 19: return "ENODEV"; case 13:return "EACCES"; case 1:return "EPERM";
+            case 2:return "ENOENT"; case 50:return "PRIVATE_ENUM"; default:return null; }
+    }
+}

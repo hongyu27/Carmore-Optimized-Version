@@ -1,4 +1,17 @@
-# 下载 CarMore V1.3（124）
+# 下载 CarMore V1.4（144）
+
+[发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.4) · [安装教程](../INSTALL.md) · [问题排查](../KNOWN_ISSUES.md) · [构建说明](../docs/V1.4/BUILD.md)
+
+车机安装只需下载 APK。V1.3 同签名正式版用户可选择「更新」。请停车后操作并保留旧安装包。
+
+| 文件 | 用途 |
+| --- | --- |
+| [CarMore-V1.4-Release.apk](V1.4/CarMore-V1.4-Release.apk) | 安卓车机安装包 |
+| [本版优化清单](../docs/V1.4/CarMore-144-Optimizations.md) · [停车测试](../docs/V1.4/CarMore-144-Test.md) | 了解 CarLife Wi-Fi 直连、热点和 CarPlay 的变化，逐项核对实车表现 |
+| [CarMore-engine-source-V1.4.zip](https://github.com/hongyu27/Carmore-Optimized-Version/releases/download/v1.4/CarMore-engine-source-V1.4.zip) | 发布页提供的开发用源码和构建工具 |
+| [SHA256SUMS.txt](V1.4/SHA256SUMS.txt) | 将下载文件的 SHA-256 与对应文件名一行核对 |
+
+## 124 历史版本与 V1.4 构建底包
 
 [发布页](https://github.com/hongyu27/Carmore-Optimized-Version/releases/tag/v1.3) · [安装教程](../INSTALL.md) · [问题排查](../KNOWN_ISSUES.md) · [开发交接](../项目交接单.md)
 

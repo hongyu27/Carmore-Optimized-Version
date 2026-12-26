@@ -1,0 +1,18 @@
+package android.net;
+
+import java.net.InetAddress;
+import java.util.Collections;
+import java.util.List;
+
+public class LinkProperties {
+    private final String iface;
+    private final LinkAddress address;
+
+    public LinkProperties(String iface, InetAddress ip) {
+        this.iface = iface;
+        this.address = new LinkAddress(ip);
+    }
+
+    public String getInterfaceName() { return iface; }
+    public List<LinkAddress> getLinkAddresses() { return Collections.singletonList(address); }
+}

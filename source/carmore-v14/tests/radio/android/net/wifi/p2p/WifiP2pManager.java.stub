@@ -1,0 +1,109 @@
+package android.net.wifi.p2p;
+
+import android.os.Looper;
+import android.content.Context;
+
+public class WifiP2pManager {
+    public static final String WIFI_P2P_STATE_CHANGED_ACTION = "state";
+    public static final String WIFI_P2P_THIS_DEVICE_CHANGED_ACTION = "device";
+    public static final String WIFI_P2P_CONNECTION_CHANGED_ACTION = "group";
+    public static final String WIFI_P2P_DISCOVERY_CHANGED_ACTION = "discovery";
+    public static final String WIFI_P2P_PEERS_CHANGED_ACTION = "peers";
+    public static final String EXTRA_DISCOVERY_STATE = "discoveryState";
+    public static final int WIFI_P2P_DISCOVERY_STARTED=2, WIFI_P2P_DISCOVERY_STOPPED=1;
+    public static final String EXTRA_WIFI_P2P_DEVICE = "wifiP2pDevice";
+    public static final String EXTRA_WIFI_STATE = "wifi_p2p_state";
+    public static final int WIFI_P2P_STATE_DISABLED = 1, WIFI_P2P_STATE_ENABLED = 2;
+    public static final int P2P_UNSUPPORTED = 1, BUSY = 2;
+
+    public class Channel {
+        public void close() { closeCount++; }
+    }
+
+    public interface ChannelListener { void onChannelDisconnected(); }
+    public interface ActionListener {
+        void onSuccess();
+        void onFailure(int reason);
+    }
+    public interface DeviceInfoListener { void onDeviceInfoAvailable(WifiP2pDevice device); }
+    public interface ConnectionInfoListener { void onConnectionInfoAvailable(WifiP2pInfo info); }
+    public interface GroupInfoListener { void onGroupInfoAvailable(WifiP2pGroup group); }
+    public interface PeerListListener { void onPeersAvailable(WifiP2pDeviceList peers); }
+    public interface DiscoveryStateListener { void onDiscoveryStateAvailable(int state); }
+
+    public final WifiP2pInfo info = new WifiP2pInfo();
+    public WifiP2pGroup group;
+    public WifiP2pDevice device = new WifiP2pDevice("CAR");
+    public int stops, scans, removed, closeCount, failures;
+    public boolean pause, noConnectionInfo;
+    public GroupInfoListener pending;
+    public boolean holdRemove, retainGroup, failQuery;
+    public int rejectRemove, groupQueries;
+    public ActionListener pendingRemove;
+    public WifiP2pDeviceList peers = new WifiP2pDeviceList();
+    public int discoveryState=WIFI_P2P_DISCOVERY_STOPPED, peerQueries, stateQueries;
+    public boolean failPeers, holdPeers, failState, holdState, holdScan;
+    public PeerListListener pendingPeers;
+    public DiscoveryStateListener pendingState;
+    public ActionListener pendingScan;
+
+    public Channel initialize(Context app, Looper looper, ChannelListener callback) {
+        return new Channel();
+    }
+
+    public void requestDeviceInfo(Channel c, DeviceInfoListener callback) {
+        callback.onDeviceInfoAvailable(device);
+    }
+
+    public void requestConnectionInfo(Channel c, ConnectionInfoListener callback) {
+        callback.onConnectionInfoAvailable(noConnectionInfo ? null : info);
+    }
+
+    public void requestGroupInfo(Channel c, GroupInfoListener callback) {
+        if (failQuery) throw new SecurityException("private vendor error");
+        groupQueries++;
+        if (pause) pending = callback;
+        else callback.onGroupInfoAvailable(group);
+    }
+
+    public void stopPeerDiscovery(Channel c, ActionListener callback) {
+        stops++;
+        if (callback != null) callback.onSuccess();
+    }
+
+    public void discoverPeers(Channel c, ActionListener callback) {
+        scans++;
+        if (holdScan) { pendingScan = callback; return; }
+        if (failures > 0) {
+            failures--;
+            callback.onFailure(BUSY);
+        } else {
+            callback.onSuccess();
+        }
+    }
+
+    public void requestPeers(Channel c, PeerListListener callback) {
+        peerQueries++;
+        if (failPeers) throw new SecurityException("private vendor error");
+        if (holdPeers) pendingPeers = callback;
+        else callback.onPeersAvailable(peers);
+    }
+
+    public void requestDiscoveryState(Channel c, DiscoveryStateListener callback) {
+        stateQueries++;
+        if (failState) throw new RuntimeException("private vendor error");
+        if (holdState) pendingState = callback;
+        else callback.onDiscoveryStateAvailable(discoveryState);
+    }
+
+    public void removeGroup(Channel c, ActionListener callback) {
+        removed++;
+        if (holdRemove) { pendingRemove = callback; return; }
+        if (removed <= rejectRemove) { callback.onFailure(BUSY); return; }
+        if (!retainGroup) {
+            group = null;
+            info.groupFormed = false;
+        }
+        callback.onSuccess();
+    }
+}
