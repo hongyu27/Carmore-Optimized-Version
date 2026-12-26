@@ -1,0 +1,7 @@
+package android.content;
+
+public abstract class BroadcastReceiver {
+    public boolean sticky;
+    public boolean isInitialStickyBroadcast() { return sticky; }
+    public abstract void onReceive(Context context, Intent intent);
+}

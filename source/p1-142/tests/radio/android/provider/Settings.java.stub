@@ -1,0 +1,9 @@
+package android.provider;
+
+public class Settings {
+    public static class Secure {
+        public static final int LOCATION_MODE_OFF = 0;
+        public static final String LOCATION_MODE = "mode";
+        public static int getInt(Object resolver, String name, int fallback) { return 1; }
+    }
+}

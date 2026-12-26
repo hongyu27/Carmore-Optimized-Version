@@ -1,0 +1,955 @@
+package com.carmore.p1;
+
+import android.content.Context;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.wifi.p2p.WifiP2pDevice;
+import android.net.wifi.p2p.WifiP2pGroup;
+import android.net.wifi.p2p.WifiP2pManager;
+import android.os.Build;
+import android.os.Handler;
+import fixture.NetworkInterface;
+import java.io.IOException;
+import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.SocketAddress;
+
+public final class DirectRadioTest implements DirectRadio.Listener {
+    private static final String GO = "192.168.49.1";
+    private static final String PEER = "192.168.49.23";
+    private static final String IFACE = "p2p-test";
+    private static int count;
+
+    private final Context context = new Context();
+    private final WifiP2pManager manager = context.p2p;
+    private final DirectRadio radio = new DirectRadio(context, this);
+    private String name = "", error = "";
+    private int errors, ready, completions;
+    private final java.util.List<String> notes = new java.util.ArrayList<>();
+    private final java.util.List<String> events = new java.util.ArrayList<>();
+
+    public void name(String value) { name = value; }
+    public void error(String value) { errors++; error = value; }
+    public void ready() { ready++; }
+    public void note(String value) {
+        events.add(value);
+        if (value.startsWith("切换 · ")) notes.add(value.substring("切换 · ".length()));
+    }
+    private void stop() { radio.close(() -> completions++); }
+
+    private void ended(String expected) {
+        check(manager.closeCount == 1 && completions == 1, "One release and one completion for " + expected);
+        check(context.receiver == null && Handler.idle(), "No stale receiver or timer for " + expected);
+        check(!notes.isEmpty() && notes.get(notes.size() - 1).equals(expected), "Expected " + expected + " got " + notes);
+        for (String line : notes) {
+            check(!line.contains("DIRECT-") && !line.contains(":") && !line.contains(IFACE)
+                    && !line.contains("192.168") && !line.contains("private"), "Unexpected radio identifier");
+        }
+    }
+
+    private static void check(boolean condition, String reason) {
+        if (!condition) throw new AssertionError(reason);
+        count++;
+    }
+
+    // Only fixed test literals are converted here. The candidate remains raw input.
+    private static InetAddress address(String value) throws IOException {
+        String[] parts = value.split("\\.");
+        return InetAddress.getByAddress(new byte[] {
+            (byte) Integer.parseInt(parts[0]), (byte) Integer.parseInt(parts[1]),
+            (byte) Integer.parseInt(parts[2]), (byte) Integer.parseInt(parts[3])
+        });
+    }
+
+    private static boolean allowed(Method method, String local, int prefix, String owner,
+                                   boolean go, String candidate) throws Exception {
+        return (Boolean) method.invoke(null, address(local), prefix, address(owner), go, candidate);
+    }
+
+    private static void addresses() throws Exception {
+        Method method = Class.forName("com.carmore.p1.DirectRadio$Route").getDeclaredMethod(
+                "validPeer", InetAddress.class, int.class, InetAddress.class, boolean.class, String.class);
+        method.setAccessible(true);
+        String[] invalid = {null, "", "0.0.0.0", "localhost", "127.0.0.1", "192.168.50.23",
+                "192.168.49.0", "192.168.49.255", GO, "255.255.255.255", "224.1.1.1",
+                "192.168.49.023", "192.168.49.27z", "192.168.49.256", "192.168.49.1 ",
+                "192.168.49.-3", "192.168.49.+2"};
+        for (String ip : invalid) check(!allowed(method, GO, 24, GO, true, ip), "Invalid IP accepted " + ip);
+        check(allowed(method, GO, 24, GO, true, PEER), "Owner accepts valid peer");
+        check(allowed(method, PEER, 24, GO, false, GO), "Client accepts valid owner");
+        check(!allowed(method, PEER, 24, GO, false, "192.168.49.33"), "Client rejects non-owner");
+        check(!allowed(method, PEER, 24, GO, true, GO), "Incorrect GO role");
+        check(!allowed(method, GO, 24, GO, false, PEER), "Incorrect GC role");
+        check(!allowed(method, GO, 0, GO, true, PEER), "Zero prefix");
+        check(!allowed(method, GO, 32, GO, true, PEER), "Single-host prefix");
+        check(!allowed(method, GO, 28, GO, true, "192.168.49.15"), "Broadcast on /28");
+        check(allowed(method, GO, 28, GO, true, "192.168.49.14"), "Last host on /28");
+        check(!allowed(method, GO, 28, GO, true, "192.168.49.16"), "Out of /28");
+    }
+
+    private static DirectRadioTest started() {
+        DirectRadioTest s = new DirectRadioTest();
+        s.radio.start();
+        check(s.name.equals("CAR"), "Expected device name before discovery");
+        return s;
+    }
+
+    private static DirectRadioTest discovering() {
+        DirectRadioTest s = started();
+        s.radio.discover();
+        check(s.manager.scans == 1, "Expected one discovery");
+        return s;
+    }
+
+    private void announceGroup(boolean go) throws IOException {
+        manager.info.groupFormed = true;
+        manager.info.isGroupOwner = go;
+        manager.info.groupOwnerAddress = address(GO);
+        manager.group = new WifiP2pGroup();
+        manager.group.go = go;
+        manager.group.members.add(new WifiP2pDevice("client"));
+        context.emit(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION);
+    }
+
+    private static DirectRadioTest grouped(boolean go) throws IOException {
+        DirectRadioTest s = discovering();
+        NetworkInterface.reset();
+        new NetworkInterface(IFACE, address(go ? GO : PEER), 24);
+        s.announceGroup(go);
+        check(s.ready == 1, "Expected one ready event " + s.error);
+        return s;
+    }
+
+    private void preflightFailed(String reason) {
+        check(errors == 1 && error.equals(reason), "Expected " + reason + ", got " + error);
+        check(manager.scans == 0 && manager.stops == 0 && manager.removed == 0, "Leave external group and discovery alone");
+        check(context.receiver == null && manager.closeCount == 1 && Handler.idle(), "Preflight teardown");
+    }
+
+    private static void preflight() throws Exception {
+        final String busy = "系统已有 Wi-Fi 直连组，请先断开手动建立的直连并保持 Wi-Fi 开启";
+        final String unknown = "暂时无法确认 Wi-Fi 直连组状态，请稍后重试";
+        DirectRadioTest s;
+        for (boolean go : new boolean[]{false, true}) {
+            s = new DirectRadioTest();
+            s.manager.group = new WifiP2pGroup();
+            s.manager.info.groupFormed = true;
+            s.manager.info.isGroupOwner = s.manager.group.go = go;
+            s.radio.start();
+            check(s.manager.groupQueries == 1 && s.name.isEmpty(), "Confirmed existing group");
+            s.preflightFailed(busy);
+        }
+        for (int state=0; state<4; state++) {
+            s = new DirectRadioTest();
+            if (state == 0 || state == 3) s.manager.group = new WifiP2pGroup();
+            if (state == 1) s.manager.info.groupFormed = true;
+            if (state >= 2) s.manager.noConnectionInfo = true;
+            s.radio.start();
+            for (int i=0; i<10; i++) s.context.emit(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION);
+            Handler.tick(249);
+            check(s.manager.groupQueries == 1 && s.name.isEmpty(), "Broadcast cannot bypass preflight");
+            Handler.tick(250);
+            check(s.manager.groupQueries == 2 && s.errors == 0, "Second inconclusive sample");
+            Handler.tick(1);
+            check(s.manager.groupQueries == 3 && s.name.isEmpty(), "Bounded samples without opening SPP");
+            s.preflightFailed(unknown);
+        }
+
+        s = new DirectRadioTest();
+        s.manager.noConnectionInfo = true;
+        s.radio.start();
+        s.manager.noConnectionInfo = false;
+        Handler.tick(250);
+        check(s.name.equals("CAR") && s.manager.groupQueries == 2, "Null info can recover to idle");
+        s.manager.group = new WifiP2pGroup();
+        s.radio.discover();
+        check(s.manager.scans == 0 && s.errors == 0, "Group appeared before discovery");
+        s.manager.info.groupFormed = true;
+        Handler.tick(250);
+        s.preflightFailed(busy);
+
+        s = started();
+        s.manager.info.groupFormed = true;
+        s.radio.discover();
+        s.manager.info.groupFormed = false;
+        s.radio.discover();
+        Handler.tick(250);
+        check(s.manager.scans == 1 && s.manager.groupQueries == 3, "Idle recheck starts discovery once");
+        NetworkInterface.reset();
+        new NetworkInterface(IFACE, address(GO), 24);
+        s.announceGroup(true);
+        Handler.tick(1600);
+        check(s.errors == 0 && s.ready == 1, "Preflight watchdog cancelled after recovery");
+        s.stop();
+        Handler.tick(2400);
+        check(s.manager.removed == 1, "Recovery retains normal ownership checks");
+        s.ended("直连组已释放");
+
+        s = new DirectRadioTest();
+        s.manager.noConnectionInfo = true;
+        s.radio.start();
+        s.manager.pause = true;
+        Handler.tick(1499);
+        check(s.errors == 0 && s.manager.pending != null, "Delayed second read");
+        Handler.tick(1);
+        s.manager.pending.onGroupInfoAvailable(null);
+        s.preflightFailed(unknown);
+
+        s = new DirectRadioTest();
+        s.manager.group = new WifiP2pGroup();
+        s.radio.start();
+        s.stop();
+        Handler.tick(5000);
+        check(s.completions == 1 && s.manager.groupQueries == 1 && s.errors == 0 &&
+                s.manager.removed == 0 && Handler.idle(), "Cancel during preflight delay");
+
+        s = started();
+        s.manager.pause = true;
+        s.context.emit(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION);
+        WifiP2pManager.GroupInfoListener old = s.manager.pending;
+        s.radio.discover();
+        old.onGroupInfoAvailable(null);
+        Handler.tick(0);
+        old.onGroupInfoAvailable(null);
+        check(s.manager.scans == 0 && s.manager.pending != old, "Stale idle result cannot authorize discovery");
+        s.stop();
+        s.manager.pending.onGroupInfoAvailable(null);
+        Handler.tick(5000);
+        check(s.completions == 1 && s.errors == 0 && s.manager.scans == 0 && s.manager.removed == 0 &&
+                Handler.idle(), "Cancel during preflight read");
+    }
+
+    private static void lifecycle() throws Exception {
+        DirectRadioTest s = new DirectRadioTest();
+        s.context.permission = false;
+        s.radio.start();
+        check(s.errors == 1 && s.context.receiver == null, "Permission gate");
+        preflight();
+
+        s = started();
+        DirectRadioTest another = new DirectRadioTest();
+        another.radio.start();
+        check(another.errors == 1 && s.errors == 0, "Concurrent start");
+        s.radio.close();
+        s.radio.close();
+        check(s.context.receiver == null && s.manager.closeCount == 1, "Close once");
+
+        s = new DirectRadioTest();
+        s.manager.pause = true;
+        s.radio.start();
+        s.radio.close();
+        s.manager.pending.onGroupInfoAvailable(null);
+        Handler.tick(32100);
+        check(s.name.isEmpty() && s.errors == 0 && s.manager.removed == 0, "Late query");
+
+        s = new DirectRadioTest();
+        s.manager.pause = true;
+        s.radio.start();
+        Handler.tick(4200);
+        s.manager.pending.onGroupInfoAvailable(null);
+        check(s.name.isEmpty() && s.errors == 1, "Query timeout");
+
+        s = new DirectRadioTest();
+        s.manager.device = null;
+        s.radio.setFallbackName("MANUAL");
+        s.radio.start();
+        Handler.tick(3999);
+        check(s.name.isEmpty(), "Too early to fall back");
+        Handler.tick(1);
+        check(s.name.equals("MANUAL"), "Fallback");
+        s.manager.device = new WifiP2pDevice("ACTUAL");
+        s.context.emit(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION);
+        check(s.name.equals("ACTUAL"), "System name replaces fallback");
+        s.radio.close();
+
+        Build.VERSION.SDK_INT = 26;
+        s = new DirectRadioTest();
+        s.radio.start();
+        check(s.name.isEmpty(), "No device-info call below API 29");
+        s.context.emit(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION);
+        check(s.name.equals("CAR"), "Legacy name broadcast");
+        s.radio.close();
+
+        s = new DirectRadioTest();
+        s.radio.start();
+        Handler.tick(10100);
+        check(s.errors == 1, "Device-name timeout");
+        Build.VERSION.SDK_INT = 34;
+
+        s = discovering();
+        s.radio.discover();
+        check(s.manager.scans == 1 && s.manager.stops == 1, "Duplicate discover");
+        Handler.tick(30020);
+        check(s.errors == 1 && s.manager.removed == 0 && s.manager.stops == 2, "Discovery timeout");
+        Handler.tick(500);
+
+        s = started();
+        s.manager.failures = 3;
+        s.radio.discover();
+        Handler.tick(4050);
+        check(s.errors == 1 && s.manager.scans == 3, "Bounded retries");
+        Handler.tick(500);
+
+        s = discovering();
+        s.manager.device = new WifiP2pDevice("OTHER");
+        s.context.emit(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION);
+        check(s.errors == 1, "Changed target");
+        Handler.tick(500);
+
+        s = discovering();
+        s.manager.info.groupFormed = s.manager.info.isGroupOwner = true;
+        s.manager.group = new WifiP2pGroup();
+        s.manager.group.members.add(s.manager.device);
+        s.manager.group.members.add(new WifiP2pDevice("second"));
+        s.context.emit(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION);
+        check(s.errors == 1 && s.manager.removed == 0, "Multiple clients");
+
+        s = grouped(true);
+        check(!s.radio.accept(GO), "Reject own address");
+        check(s.radio.accept(PEER), "Accept peer");
+        Handler.tick(5);
+        s.radio.close();
+        check(s.manager.removed == 1 && s.manager.closeCount == 1, "Release only confirmed group");
+        check(!s.radio.accept(PEER), "No late address acceptance");
+
+        s = grouped(true);
+        s.manager.group.members.get(0).deviceAddress = "02:00:00:00:00:00";
+        s.radio.close();
+        Handler.tick(2400);
+        check(s.manager.removed == 0, "Preserve unconfirmed group");
+
+        s = grouped(true);
+        int before = s.manager.groupQueries;
+        s.radio.close();
+        Handler.tick(2400);
+        check(s.manager.removed == 1 && s.manager.groupQueries >= before + 3,
+                "Stable unique peer before IP must be checked twice, released and verified");
+
+        s = grouped(true);
+        s.radio.accept(PEER);
+        Handler.tick(5);
+        s.manager.group.ssid = "replacement";
+        s.radio.close();
+        check(s.manager.removed == 0, "Preserve replacement group");
+
+        s = grouped(true);
+        s.radio.accept(PEER);
+        Handler.tick(5);
+        s.manager.pause = true;
+        s.radio.close();
+        Handler.tick(1600);
+        s.manager.pending.onGroupInfoAvailable(s.manager.group);
+        check(s.manager.removed == 0 && s.manager.closeCount == 1, "Late cleanup");
+
+        s = grouped(true);
+        s.radio.accept(PEER);
+        Handler.tick(5);
+        s.manager.info.groupFormed = false;
+        s.manager.group = null;
+        s.context.emit(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION);
+        check(s.errors == 1 && s.manager.removed == 0, "Disconnected");
+    }
+
+    /** Intercepts all binding in memory. No system socket is bound or connected. */
+    private static class FakeSocket extends Socket {
+        private InetAddress source;
+        @Override public void bind(SocketAddress addr) {
+            if (source != null) throw new AssertionError("Double bind");
+            source = ((InetSocketAddress) addr).getAddress();
+        }
+        @Override public InetAddress getLocalAddress() { return source; }
+        @Override public boolean isBound() { return source != null; }
+        @Override public void connect(SocketAddress ignored) { throw new AssertionError("Unexpected connect"); }
+        @Override public void connect(SocketAddress ignored, int timeout) {
+            throw new AssertionError("Unexpected connect");
+        }
+    }
+
+    private void rejectsBind(String ip) throws IOException {
+        try (FakeSocket socket = new FakeSocket()) {
+            try {
+                radio.bind(socket, ip);
+                throw new AssertionError("Unexpected bind " + ip);
+            } catch (IOException expected) {
+                check(!socket.isBound(), "Invalid route must be rejected before binding");
+            }
+        }
+    }
+
+    private static void routing() throws Exception {
+        NetworkInterface.reset();
+        DirectRadioTest s = discovering();
+        s.announceGroup(true);
+        check(s.ready == 0, "No interface yet");
+        new NetworkInterface(IFACE, address(GO), 24);
+        Handler.tick(600);
+        check(s.ready == 1, "IPv4 after formation");
+        s.rejectsBind(PEER);
+        check(s.radio.accept(PEER), "Confirm peer");
+        check(!s.radio.accept("192.168.49.24"), "Cannot change peer mid-session");
+        s.rejectsBind("192.168.49.24");
+        try (FakeSocket socket = new FakeSocket()) {
+            s.radio.bind(socket, PEER);
+            check(address(GO).equals(socket.source), "Use group source without Android Network");
+        }
+        new NetworkInterface("other", address("192.168.49.78"), 24);
+        s.rejectsBind(PEER);
+
+        Network n = new Network();
+        LinkProperties link = new LinkProperties(IFACE, address(GO));
+        s.context.connectivity.networks.put(n, link);
+        try (FakeSocket socket = new FakeSocket()) {
+            s.radio.bind(socket, PEER);
+            check(n.bound == socket && address(GO).equals(socket.source), "Bind exact Network before source");
+        }
+        n.fail = true;
+        s.rejectsBind(PEER);
+        n.fail = false;
+        s.context.connectivity.networks.put(new Network(), link);
+        s.rejectsBind(PEER);
+        s.context.connectivity.networks.clear();
+        NetworkInterface.reset();
+        s.rejectsBind(PEER);
+        s.radio.close();
+        s.rejectsBind(PEER);
+
+        s = grouped(false);
+        check(!s.radio.accept("192.168.49.82") && s.radio.accept(GO), "Client connects only to GO");
+        try (FakeSocket socket = new FakeSocket()) {
+            s.radio.bind(socket, GO);
+            check(address(PEER).equals(socket.source), "Client source");
+        }
+        s.manager.group.owner.deviceAddress = "02:BB:00:00:00:12";
+        s.radio.close();
+        check(s.manager.removed == 0, "Preserve new peer on same SSID");
+        check(Handler.idle(), "All timers cleared");
+    }
+
+    private static DirectRadio.Binding verifyBinding(DirectRadioTest s,boolean success,String stage) throws Exception {
+        DirectRadio.Binding trace=new DirectRadio.Binding();
+        try(FakeSocket sock=new FakeSocket()){
+            try {
+                s.radio.bind(sock,PEER,trace);
+                check(success && sock.isBound() && address(GO).equals(sock.source),"bound to GO");
+            } catch (IOException e) {
+                check(!success && !sock.isBound(),"rejected without a default route");
+            }
+            check(stage.equals(trace.step),"expected "+stage+" got "+trace.step);
+            String line=trace.line(7240);
+            check(!line.contains("PRIVATE") && !line.contains("192.168") && !line.contains(IFACE),"bounded diagnostics");
+        }
+        return trace;
+    }
+
+    private static void binding132() throws Exception {
+        int sdk=Build.VERSION.SDK_INT;
+        DirectRadioTest s=grouped(true);
+        check(s.radio.accept(PEER),"handshake");
+        Build.VERSION.SDK_INT=37;
+        fixture.DatagramSocket.selected=address(GO);
+        NetworkInterface vpn=new NetworkInterface("virtual",address("10.42.1.4"),24);
+        vpn.denied=true;
+        DirectRadio.Binding good=verifyBinding(s,true,"绑定完成");
+        check(vpn.queried==0 && good.match.equals("未匹配"),"irrelevant broken interface ignored");
+        NetworkInterface.failures=1;
+        good=verifyBinding(s,true,"绑定完成");
+        check(good.recovered() && good.recovery(7240).equals("绑定兼容 · 7240 · 接口枚举 · ENODEV"),"refresh failed snapshot");
+        NetworkInterface.failures=2;
+        check(verifyBinding(s,false,"接口枚举").reason.equals("ENODEV"),"refresh bounded once");
+        NetworkInterface.errorCode=13;
+        NetworkInterface.failures=2;
+        check(verifyBinding(s,false,"接口枚举").reason.equals("EACCES") && NetworkInterface.failures==1,"no retry on denied");
+        NetworkInterface.failures=0;
+        Network net=new Network();
+        LinkProperties link=new LinkProperties(IFACE,address(GO));
+        s.context.connectivity.networks.put(net,link);
+        good=verifyBinding(s,true,"绑定完成");
+        check(net.bound==null && good.reason.equals("兼容成功") && good.match.equals("已匹配"),"SDK 37 exact source");
+        check(fixture.DatagramSocket.closed==fixture.DatagramSocket.made && fixture.DatagramSocket.made==1,"probe reclaimed");
+        s.context.connectivity.dropAfter=1;
+        NetworkInterface.failures=1;
+        NetworkInterface.errorCode=19;
+        check(verifyBinding(s,false,"网络匹配").match.equals("未匹配"),"no downgrade after losing matched Network");
+        s.context.connectivity.networks.put(net,link);
+        NetworkInterface.errorCode=13;
+        Build.VERSION.SDK_INT=27;
+        verifyBinding(s,true,"绑定完成");
+        check(net.bound!=null && fixture.DatagramSocket.made==1,"unchanged 8.1 selection");
+        Build.VERSION.SDK_INT=37;
+        net.bound=null;
+        fixture.DatagramSocket.selected=address("10.0.0.5");
+        verifyBinding(s,true,"绑定完成");
+        check(net.bound!=null,"different route requires explicit network");
+        fixture.DatagramSocket.selected=address(GO);
+        fixture.DatagramSocket.error=true;
+        net.bound=null;
+        verifyBinding(s,true,"绑定完成");
+        check(net.bound!=null && fixture.DatagramSocket.closed==fixture.DatagramSocket.made,"unavailable route keeps Network");
+        fixture.DatagramSocket.error=false;
+        net.bound=null;
+        NetworkInterface overlap=new NetworkInterface("wlan",address("192.168.49.77"),24);
+        verifyBinding(s,true,"绑定完成");
+        check(net.bound!=null,"conflicting prefix stays pinned");
+        net.denied=true;
+        check(verifyBinding(s,false,"网络绑定").reason.equals("权限"),"no default after permission denied");
+        net.denied=false;
+        net.fail=true;
+        check(verifyBinding(s,false,"网络绑定").reason.equals("读写"),"no default after network bind failure");
+        net.fail=false;
+        overlap.denied=true;
+        check(verifyBinding(s,false,"其他网卡").reason.equals("EACCES"),"unreadable conflicting candidate");
+        overlap.denied=false;
+        NetworkInterface.getByName(IFACE).denied=true;
+        check(verifyBinding(s,false,"目标网卡").reason.equals("EACCES"),"target not readable");
+        NetworkInterface.getByName(IFACE).denied=false;
+        NetworkInterface.getByName(IFACE).down=true;
+        verifyBinding(s,false,"路由校验");
+        NetworkInterface.getByName(IFACE).down=false;
+        s.context.connectivity.networks.put(new Network(),link);
+        verifyBinding(s,false,"网络匹配");
+        s.context.connectivity.networks.clear();
+        verifyBinding(s,false,"路由校验");
+        overlap.down=true;
+        DirectRadio.Binding failed=new DirectRadio.Binding();
+        try (java.net.Socket sock=new java.net.Socket(){
+            @Override public void bind(SocketAddress addr) throws IOException { throw new java.net.SocketException("PRIVATE"); }
+        }){
+            try {s.radio.bind(sock,PEER,failed); throw new AssertionError("side effect");}
+            catch(IOException e){check(failed.step.equals("本地绑定") && failed.reason.equals("套接字"),"local bind failure");}
+        }
+        try (FakeSocket sock=new FakeSocket(){
+            @Override public InetAddress getLocalAddress(){return null;}
+        }){
+            try {s.radio.bind(sock,PEER,failed); throw new AssertionError("not verified");}
+            catch(IOException e){check(failed.step.equals("地址核验"),"address mismatch");}
+        }
+        check(DirectRadio.Binding.category(new android.system.ErrnoException(50)).equals("其他系统错误"),"no arbitrary errno");
+        check(DirectRadio.Binding.category(new android.system.ErrnoException(79)).equals("其他系统错误"),"unknown errno");
+        s.radio.close();
+        verifyBinding(s,false,"会话检查");
+        Build.VERSION.SDK_INT=sdk;
+    }
+
+    private static void handoff() throws Exception {
+        DirectRadioTest s = started();
+        s.radio.close();
+        s.stop();
+        s.stop();
+        check(s.manager.closeCount == 1 && s.completions == 1, "Completion after no-arg close");
+
+        s = discovering();
+        s.stop();
+        check(s.completions == 0, "Wait for late invitations");
+        Handler.tick(500);
+        s.ended("未发现直连组");
+
+        s = discovering();
+        s.stop();
+        s.manager.group = new WifiP2pGroup();
+        s.manager.group.members.add(new WifiP2pDevice("client"));
+        s.manager.info.isGroupOwner = s.manager.info.groupFormed = true;
+        s.manager.info.groupOwnerAddress = address(GO);
+        Handler.tick(500);
+        check(s.manager.removed == 0, "Never adopt a late group");
+        s.ended("退出时新成组，保留");
+
+        for (boolean go : new boolean[]{true, false}) {
+            s = grouped(go);
+            s.stop();
+            s.stop();
+            check(s.completions == 0 && s.manager.removed == 0, "Do not remove on one pre-IP sample");
+            DirectRadioTest other = new DirectRadioTest();
+            other.radio.start();
+            check(other.errors == 1 && other.manager.scans == 0, "No new attempt during cleanup");
+            Handler.tick(2400);
+            check(s.manager.removed == 1, "Consistent unique peer before IP");
+            s.ended("直连组已释放");
+        }
+
+        for (int changed = 0; changed < 6; changed++) {
+            s = grouped(true);
+            s.stop();
+            switch (changed) {
+                case 0: s.manager.group.members.get(0).deviceAddress = "02:BB:00:00:00:12"; break;
+                case 1: s.manager.group.owner.deviceAddress = "02:BB:00:00:00:12"; break;
+                case 2: s.manager.group.iface = "other"; break;
+                case 3: s.manager.group.members.add(new WifiP2pDevice("second")); break;
+                case 4: s.manager.info.groupOwnerAddress = address("192.168.49.24"); break;
+                default: s.manager.group.go = false;
+            }
+            Handler.tick(2400);
+            check(s.manager.removed == 0, "Replacement before second sample " + changed);
+            s.ended("直连组已变化，保留");
+        }
+
+        s = grouped(true);
+        s.radio.accept(PEER);
+        s.manager.retainGroup = true;
+        s.stop();
+        Handler.tick(300);
+        check(s.manager.removed == 1 && s.completions == 0, "Acceptance does not mean removed");
+        s.manager.group = null;
+        s.manager.info.groupFormed = false;
+        Handler.tick(300);
+        s.ended("直连组已释放");
+
+        s = grouped(true);
+        s.manager.rejectRemove = 1;
+        s.stop();
+        Handler.tick(2400);
+        check(s.manager.removed == 2 && s.notes.contains("直连组释放重试"), "Retry BUSY once");
+        s.ended("直连组已释放");
+
+        s = grouped(true);
+        s.manager.retainGroup = true;
+        s.stop();
+        Handler.tick(2400);
+        check(s.manager.removed == 2, "Bound retries on retained group");
+        s.ended("直连组释放未确认");
+
+        s = grouped(true);
+        s.radio.accept(PEER);
+        s.manager.rejectRemove = 1;
+        s.stop();
+        s.manager.group.members.get(0).deviceAddress = "02:AA:10:10:10:10";
+        Handler.tick(2400);
+        check(s.manager.removed == 1, "Do not retry on replacement peer");
+        s.ended("直连组已变化，保留");
+
+        s = grouped(true);
+        s.manager.holdRemove = true;
+        s.radio.close();
+        s.stop();
+        Handler.tick(2400);
+        s.ended("直连组释放未确认");
+        s.manager.pendingRemove.onSuccess();
+        s.manager.pendingRemove.onFailure(WifiP2pManager.BUSY);
+        s.stop();
+        Handler.tick(2400);
+        check(s.manager.removed == 1, "Late action callbacks are ignored");
+        s.ended("直连组释放未确认");
+
+        s = grouped(true);
+        s.manager.pause = true;
+        s.stop();
+        Handler.tick(2400);
+        s.manager.pending.onGroupInfoAvailable(s.manager.group);
+        check(s.manager.removed == 0, "Late group callback is ignored");
+        s.ended("直连组检查超时");
+
+        s = grouped(true);
+        s.manager.failQuery = true;
+        s.stop();
+        s.ended("直连组释放未确认");
+
+        // A replacement before the interface comes up must not become 'ours'
+        // by merely staying present while the close checks run.
+        NetworkInterface.reset();
+        s = discovering();
+        s.announceGroup(true);
+        s.manager.group.members.get(0).deviceAddress = "02:55:00:00:00:11";
+        new NetworkInterface(IFACE, address(GO), 24);
+        Handler.tick(600);
+        s.stop();
+        Handler.tick(2400);
+        check(s.manager.removed == 0, "Changed peer during DHCP");
+        s.ended("直连组身份不足，保留");
+
+        for (String hidden : new String[]{null, "", "02:00:00:00:00:00", "00:00:00:00:00:00",
+                                          "01:00:00:00:00:01", "FF:FF:FF:FF:FF:FF", "alias"}) {
+            NetworkInterface.reset();
+            s = discovering();
+            s.announceGroup(true);
+            s.manager.group.members.get(0).deviceAddress = hidden;
+            new NetworkInterface(IFACE, address(GO), 24);
+            Handler.tick(600);
+            s.radio.accept(PEER);
+            Handler.tick(1);
+            s.stop();
+            Handler.tick(2400);
+            check(s.manager.removed == 0, "Hidden or invalid identity despite SPP address");
+            s.ended("直连组身份不足，保留");
+        }
+
+        s = grouped(false);
+        s.stop();
+        s.manager.group.members.get(0).deviceAddress = "02:AA:00:00:00:49";
+        Handler.tick(2400);
+        check(s.manager.removed == 0, "Group retained when membership changes with same GO");
+        s.ended("直连组已变化，保留");
+
+        s = grouped(true);
+        s.manager.group.members.clear();
+        s.context.emit(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION);
+        s.manager.group.members.add(new WifiP2pDevice("client"));
+        s.stop();
+        Handler.tick(2400);
+        check(s.manager.removed == 0, "Do not reacquire identity after disappearance");
+        s.ended("直连组身份不足，保留");
+
+        s = grouped(true);
+        s.manager.holdRemove = true;
+        s.stop();
+        Handler.tick(2299);
+        check(s.completions == 0, "Close callback deferred while framework still owns action");
+        Handler.tick(1);
+        s.ended("直连组释放未确认");
+        DirectRadioTest next = started();
+        s.manager.pendingRemove.onSuccess();
+        check(next.errors == 0 && next.manager.closeCount == 0 && next.manager.removed == 0,
+                "Old callback cannot disturb the next session");
+        next.radio.close();
+        check(Handler.idle(), "No timers left after replacement");
+    }
+
+    private void signal(boolean running) {
+        int state = running ? WifiP2pManager.WIFI_P2P_DISCOVERY_STARTED : WifiP2pManager.WIFI_P2P_DISCOVERY_STOPPED;
+        manager.discoveryState = state;
+        context.emit(WifiP2pManager.WIFI_P2P_DISCOVERY_CHANGED_ACTION, state);
+    }
+
+    private static DirectRadioTest stoppedAt(int millis) {
+        DirectRadioTest s = discovering();
+        s.signal(true);
+        Handler.tick(millis);
+        s.signal(false);
+        check(s.events.contains("系统已受理直连发现") && s.events.contains("系统已停止直连发现，等待成组"),
+                "Paired start and stop after accepted discovery");
+        return s;
+    }
+
+    private void finishScan() {
+        stop();
+        Handler.tick(2400);
+        check(completions == 1 && context.receiver == null && Handler.idle(), "Scan finishes without pending work");
+    }
+
+    private static void discovery133() throws Exception {
+        Build.VERSION.SDK_INT = 37;
+        NetworkInterface.reset();
+        new NetworkInterface(IFACE, address(GO), 24);
+        for (int delay : new int[]{4017, 16237}) {
+            DirectRadioTest s = stoppedAt(1000);
+            Handler.tick(delay - 1000);
+            s.announceGroup(true);
+            int queries = s.manager.groupQueries;
+            Handler.tick(31000);
+            check(s.manager.scans == 1 && s.ready == 1 && s.errors == 0, "Normal slow group at " + delay);
+            check(s.manager.groupQueries == queries && s.manager.peerQueries == 0, "No polling after group");
+            s.manager.group = null;
+            s.manager.info.groupFormed = false;
+            s.context.emit(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION);
+            check(s.error.startsWith("Wi-Fi 直连已断开"), "Disconnect still reported after group");
+            s.finishScan();
+        }
+        DirectRadioTest s = stoppedAt(1000);
+        Handler.tick(17599);
+        check(s.manager.scans == 1, "Wait for two empty samples after 18s");
+        Handler.tick(1);
+        check(s.manager.scans == 2 && s.manager.peerQueries == 1 && s.manager.stateQueries == 1 &&
+                s.manager.stops == 1, "Exactly one recovery without stopping another discovery");
+        check(s.events.contains("直连发现已停止，尝试恢复一次"), "Recovery event");
+        s.signal(true);
+        s.signal(false);
+        Handler.tick(11399);
+        check(s.manager.scans == 2 && s.errors == 0, "No third discovery");
+        Handler.tick(1);
+        check(s.errors == 1 && s.error.startsWith("直连成组超时"), "Deadline stays at 30s");
+        s.finishScan();
+
+        s = stoppedAt(19000);
+        Handler.tick(4000);
+        check(s.manager.scans == 1, "Grace for late invitation");
+        Handler.tick(1000);
+        check(s.manager.scans == 2, "Late stop within recovery window");
+        s.finishScan();
+
+        s = stoppedAt(22000);
+        Handler.tick(7500);
+        check(s.manager.scans == 1, "Too close to timeout");
+        s.finishScan();
+
+        s = stoppedAt(1000);
+        s.signal(true);
+        Handler.tick(22000);
+        s.announceGroup(true);
+        s.finishScan();
+        check(s.manager.scans == 1 && s.manager.stops == 1 && s.manager.removed == 0,
+                "An external restart owns its discovery and group");
+
+        s = discovering();
+        s.context.receiver.sticky = true;
+        s.signal(true);
+        s.context.receiver.sticky = false;
+        s.signal(false);
+        Handler.tick(26000);
+        check(s.manager.scans == 1 && s.manager.peerQueries == 0, "Sticky or unpaired stop is not evidence");
+        s.signal(true);
+        s.finishScan();
+        check(s.manager.stops == 1, "Do not stop another scan after an unpaired stop");
+
+        s = discovering();
+        s.signal(true);
+        Handler.tick(29401);
+        check(s.manager.scans == 1 && s.manager.peerQueries == 0, "No blind rescan");
+        s.manager.info.groupFormed = s.manager.info.isGroupOwner = true;
+        s.manager.info.groupOwnerAddress = address(GO);
+        s.manager.group = new WifiP2pGroup();
+        Handler.tick(99);
+        check(s.ready == 1, "Final refresh catches a group without a broadcast");
+        Handler.tick(1000);
+        check(s.errors == 0, "Final refresh cancels timeout on success");
+        s.finishScan();
+
+        for (int reason=0; reason<16; reason++) {
+            s = stoppedAt(1000);
+            switch (reason) {
+                case 0: s.manager.noConnectionInfo = true; break;
+                case 1: s.manager.group = new WifiP2pGroup(); break;
+                case 2: s.manager.info.groupFormed = true; break;
+                case 3: s.manager.peers = null; break;
+                case 4: s.manager.failPeers = true; break;
+                case 5: s.manager.failState = true; break;
+                case 6: s.manager.discoveryState = WifiP2pManager.WIFI_P2P_DISCOVERY_STARTED; break;
+                case 7: s.manager.discoveryState = -1; break;
+                case 8: s.manager.holdPeers = true; break;
+                case 9: s.manager.holdState = true; break;
+                case 10: s.context.emit(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION); break;
+                case 13: s.context.permission = false; break;
+                case 14: s.context.location.enabled = false; break;
+                case 15: s.context.wifi.enabled = false; break;
+                default:
+                    WifiP2pDevice peer = new WifiP2pDevice("private");
+                    peer.status = reason == 11 ? WifiP2pDevice.INVITED : WifiP2pDevice.CONNECTED;
+                    s.manager.peers.devices.add(peer);
+            }
+            Handler.tick(18200);
+            if (s.manager.holdPeers) s.manager.pendingPeers.onPeersAvailable(s.manager.peers);
+            if (s.manager.holdState) s.manager.pendingState.onDiscoveryStateAvailable(1);
+            Handler.tick(7000);
+            check(s.errors == 0 && s.manager.scans == 1 && s.manager.stops == 1,
+                    "Unclear state or invitation suppresses recovery " + reason);
+            s.finishScan();
+            check(s.manager.removed == 0, "Uncertain group retained " + reason);
+        }
+
+        s = stoppedAt(1000);
+        s.manager.holdPeers = true;
+        Handler.tick(17600);
+        s.context.emit(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION);
+        s.manager.pendingPeers.onPeersAvailable(s.manager.peers);
+        check(s.manager.scans == 1 && s.manager.stateQueries == 0, "Ignore outdated peer list");
+        s.finishScan();
+
+        s = stoppedAt(1000);
+        s.manager.holdState = true;
+        Handler.tick(17600);
+        s.context.permission = false;
+        s.manager.pendingState.onDiscoveryStateAvailable(1);
+        check(s.manager.scans == 1, "Permission revoked during guard");
+        s.finishScan();
+
+        s = stoppedAt(1000);
+        s.manager.holdState = true;
+        Handler.tick(17600);
+        s.announceGroup(true);
+        s.manager.pendingState.onDiscoveryStateAvailable(1);
+        check(s.manager.scans == 1 && s.ready == 1, "Group beats delayed stopped-state callback");
+        s.finishScan();
+
+        s = stoppedAt(1000);
+        s.manager.holdState = true;
+        Handler.tick(17600);
+        s.finishScan();
+        DirectRadioTest next = discovering();
+        s.manager.pendingState.onDiscoveryStateAvailable(1);
+        check(next.manager.scans == 1 && s.manager.scans == 1, "Old state callback after cancel and restart");
+        next.finishScan();
+
+        s = stoppedAt(1000);
+        s.manager.failures = 1;
+        Handler.tick(22000);
+        check(s.manager.scans == 2 && s.errors == 0 &&
+                s.events.contains("直连发现恢复未受理，继续等待成组"), "Recovery rejected without another stop/retry");
+        s.announceGroup(true);
+        check(s.ready == 1, "An invitation can still complete");
+        s.finishScan();
+
+        s = started();
+        s.manager.failures = 1;
+        s.radio.discover();
+        s.signal(true);
+        s.signal(false);
+        Handler.tick(21000);
+        check(s.manager.scans == 2 && s.manager.peerQueries == 0 && s.errors == 0,
+                "Failure before acceptance retains 132 retries only");
+        s.finishScan();
+
+        s = stoppedAt(1000);
+        s.manager.holdScan = true;
+        Handler.tick(17600);
+        s.signal(true);
+        s.signal(false);
+        s.manager.pendingScan.onSuccess();
+        s.manager.pendingScan.onFailure(2);
+        s.finishScan();
+        check(s.manager.stops == 1 && s.manager.scans == 2, "Late acceptance cannot claim a stopped scan");
+
+        for (boolean restarted : new boolean[]{false, true}) {
+            s = stoppedAt(1000);
+            s.manager.holdScan = true;
+            Handler.tick(17600);
+            if (restarted) { s.signal(false); s.signal(true); }
+            s.stop();
+            s.manager.pendingScan.onSuccess();
+            s.manager.pendingScan.onFailure(2);
+            s.finishScan();
+            check(s.manager.stops == (restarted ? 1 : 2) && s.manager.scans == 2 && s.errors == 0,
+                    "Cancel a submitted retry only while still owned");
+        }
+
+        s = stoppedAt(1000);
+        s.manager.peers.devices.add(new WifiP2pDevice("private"));
+        s.manager.holdScan = true;
+        Handler.tick(17600);
+        s.signal(true);
+        s.manager.pendingScan.onSuccess();
+        s.manager.pendingScan.onSuccess();
+        s.manager.pendingScan.onFailure(2);
+        s.announceGroup(true);
+        check(s.ready == 1 && java.util.Collections.frequency(s.events,"系统已受理直连发现") == 2 &&
+                !s.events.contains("直连发现恢复未受理，继续等待成组"), "Recovery accepted and group ready once");
+        s.finishScan();
+        check(s.manager.removed == 1, "Fresh recovered group uses existing ownership rules");
+
+        Build.VERSION.SDK_INT = 27;
+        s = new DirectRadioTest();
+        s.radio.start();
+        s.context.emit(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION);
+        s.radio.discover();
+        s.signal(true);
+        s.signal(false);
+        Handler.tick(18600);
+        check(s.manager.scans == 2 && s.manager.peerQueries == 1 && s.manager.stateQueries == 0,
+                "API 27 does not require requestDiscoveryState");
+        s.finishScan();
+        Build.VERSION.SDK_INT = 34;
+    }
+
+    public static void main(String[] args) throws Exception {
+        addresses();
+        int addressCount = count;
+        lifecycle();
+        discovery133();
+        int stateCount = count - addressCount;
+        routing();
+        binding132();
+        int routeCount = count - stateCount - addressCount;
+        int prior = count;
+        handoff();
+        System.out.println("DirectRadio PASS: addresses=" + addressCount + ", lifecycle=" + stateCount
+                + ", routing=" + routeCount + ", handoff=" + (count-prior) + ", total=" + count);
+    }
+}

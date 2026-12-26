@@ -1,0 +1,7 @@
+/out/
+/tools/
+/tests/radio/.radio-build-*/
+*.apk
+*.class
+*.dex
+*.jar

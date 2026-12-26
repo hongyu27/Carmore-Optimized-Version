@@ -1,0 +1,21 @@
+package android.content;
+
+import android.net.wifi.p2p.WifiP2pDevice;
+import android.net.wifi.p2p.WifiP2pManager;
+
+public class Intent {
+    private final String action;
+    private final WifiP2pDevice device;
+
+    Intent(String action, WifiP2pDevice device) {
+        this.action = action;
+        this.device = device;
+    }
+
+    public String getAction() { return action; }
+    public WifiP2pDevice getParcelableExtra(String key) { return device; }
+    public int discoveryState;
+    public int getIntExtra(String key, int fallback) {
+        return WifiP2pManager.EXTRA_DISCOVERY_STATE.equals(key) ? discoveryState : fallback;
+    }
+}

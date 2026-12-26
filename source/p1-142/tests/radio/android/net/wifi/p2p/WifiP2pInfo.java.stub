@@ -1,0 +1,8 @@
+package android.net.wifi.p2p;
+
+import java.net.InetAddress;
+
+public class WifiP2pInfo {
+    public InetAddress groupOwnerAddress;
+    public boolean groupFormed, isGroupOwner;
+}

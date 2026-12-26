@@ -1,0 +1,14 @@
+package fixture;
+import java.net.*;
+public class DatagramSocket implements AutoCloseable {
+    public static InetAddress selected;
+    public static boolean error;
+    public static int made,closed;
+    public DatagramSocket(SocketAddress addr) { made++; }
+    public void connect(SocketAddress peer)throws SocketException {
+        if(error) throw new SocketException("PRIVATE");
+    }
+    public boolean isConnected() { return true; }
+    public InetAddress getLocalAddress() { return selected; }
+    public void close() {closed++;}
+}

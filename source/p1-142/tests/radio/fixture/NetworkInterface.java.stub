@@ -1,0 +1,40 @@
+package fixture;
+
+import java.net.InetAddress;
+import java.net.SocketException;
+import java.util.*;
+
+public final class NetworkInterface {
+    private static final Map<String, NetworkInterface> all = new LinkedHashMap<>();
+    private final List<InterfaceAddress> addresses;
+    private final String name;
+    public static int enumerations,failures;
+    public static int errorCode=19;
+    public boolean denied,down;
+    public int queried;
+    static SocketException gone() {
+        SocketException error=new SocketException("PRIVATE_ADDRESS");
+        error.initCause(new android.system.ErrnoException(errorCode));
+        return error;
+    }
+
+    public NetworkInterface(String name, InetAddress address, int prefix) {
+        this.name = name;
+        addresses = Collections.singletonList(new InterfaceAddress(address, prefix));
+        all.put(name, this);
+    }
+
+    public static void reset() { all.clear(); enumerations=failures=0; errorCode=19; }
+    public static NetworkInterface getByName(String name) throws SocketException {
+        return all.get(name);
+    }
+
+    public static Enumeration<NetworkInterface> getNetworkInterfaces() throws SocketException {
+        enumerations++; if (failures>0) { failures--; throw gone(); }
+        return Collections.enumeration(all.values());
+    }
+
+    public List<InterfaceAddress> getInterfaceAddresses() { return addresses; }
+    public String getName() { return name; }
+    public boolean isUp() throws SocketException { queried++; if(denied) throw gone(); return !down; }
+}

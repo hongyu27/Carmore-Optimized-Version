@@ -1,0 +1,56 @@
+package android.os;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+
+/** Time advances only when a test calls tick(). */
+public class Handler {
+    private static final ArrayList<Event> events = new ArrayList<>();
+    static long now;
+
+    private static final class Event {
+        final Handler handler;
+        final long at;
+        final Runnable task;
+
+        Event(Handler handler, long at, Runnable task) {
+            this.handler = handler;
+            this.at = at;
+            this.task = task;
+        }
+    }
+
+    public Handler(Looper looper) {}
+
+    public void removeCallbacks(Runnable task) {
+        events.removeIf(e -> e.handler == this && e.task == task);
+    }
+
+    public void removeCallbacksAndMessages(Object token) {
+        if (token != null) throw new UnsupportedOperationException("Use a private handler");
+        events.removeIf(e -> e.handler == this);
+    }
+
+    public boolean post(Runnable task) { return postDelayed(task, 0); }
+
+    public boolean postDelayed(Runnable task, long delay) {
+        events.add(new Event(this, now + delay, task));
+        return true;
+    }
+
+    public static void tick(long delta) {
+        long limit = now + delta;
+        int dispatches = 0;
+        while (!events.isEmpty()) {
+            if (++dispatches > 2000) throw new AssertionError("Unbounded timer loop");
+            events.sort(Comparator.comparingLong(e -> e.at));
+            if (events.get(0).at > limit) break;
+            Event event = events.remove(0);
+            now = event.at;
+            event.task.run();
+        }
+        now = limit;
+    }
+
+    public static boolean idle() { return events.isEmpty(); }
+}

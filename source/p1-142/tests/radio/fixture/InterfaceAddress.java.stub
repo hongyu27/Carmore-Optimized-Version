@@ -1,0 +1,16 @@
+package fixture;
+
+import java.net.InetAddress;
+
+public final class InterfaceAddress {
+    private final InetAddress address;
+    private final short prefix;
+
+    public InterfaceAddress(InetAddress address, int prefix) {
+        this.address = address;
+        this.prefix = (short) prefix;
+    }
+
+    public InetAddress getAddress() { return address; }
+    public short getNetworkPrefixLength() { return prefix; }
+}
